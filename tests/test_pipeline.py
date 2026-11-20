@@ -123,8 +123,7 @@ def test_document_title_is_between_phase_and_submitted_in_export_and_dashboard(
     tmp_path, workspace_titles, expected
 ):
     from html import escape
-    from xccb_report.gui import DOCUMENT_COLUMNS
-    from xccb_report.results import read_results
+    from xccb_report.results import DOCUMENT_FIELDS, read_results
 
     original, output = tmp_path / "source.xlsx", tmp_path / "report.xlsx"
     source(original)
@@ -181,7 +180,7 @@ def test_document_title_is_between_phase_and_submitted_in_export_and_dashboard(
         assert "Document title unavailable" in book["Audit"]["H2"].value
     book.close()
     _, _, documents = read_results(output)
-    columns = [column[1] for column in DOCUMENT_COLUMNS]
+    columns = [column[1] for column in DOCUMENT_FIELDS]
     phase = columns.index("Phase")
     assert columns[phase : phase + 3] == ["Phase", "Document", "Submitted"]
     assert documents[0][phase + 1] == expected
@@ -192,6 +191,108 @@ def test_document_title_is_between_phase_and_submitted_in_export_and_dashboard(
     book = load_workbook(original)
     assert book.active["AQ3"].value == "CCB Title"
     book.close()
+
+
+def test_source_document_column_is_deduplicated_and_used_only_when_live_title_missing(
+    tmp_path,
+):
+    from xccb_report.results import read_report
+
+    original = tmp_path / "source_with_doc.xlsx"
+    source(original)
+    book = load_workbook(original)
+    sheet = book.active
+    sheet["AQ3"] = "CCB Title"
+    sheet["AQ4"] = "Board Title Must Never Appear"
+    sheet["AR3"] = "Document"
+    sheet["AR4"] = "Workbook Fallback Whitepaper Title"
+    sheet["AR5"] = "Workbook Fallback Whitepaper Title"
+    book.save(original)
+    book.close()
+
+    class FailReader:
+        metrics = {}
+
+        def get(self, url):
+            raise OSError("offline")
+
+    out_fallback = tmp_path / "fallback.xlsx"
+    report(original, out_fallback, config(), tmp_path / "ev1", reader=FailReader(), reporting_month="2026-10")
+    wb = load_workbook(out_fallback)
+    headers = [c.value for c in wb["Flawless submissions"][1]]
+    assert headers.count("Document") == 1
+    assert "CCB Title" not in headers
+    wb.close()
+    _, _, docs, _ = read_report(out_fallback, read_only=True)
+    assert docs[0][5] == "Workbook Fallback Whitepaper Title"
+
+
+def test_sspi_adapter_extracts_urllib3_v2_peercert_and_falls_back_to_ntlm_and_powershell(
+    monkeypatch,
+):
+    import http.client
+    from unittest.mock import MagicMock, patch
+    import requests
+    import urllib3
+    from xccb_report.site import WindowsReader, WindowsTrustAdapter, _SspiNegotiateAuth
+
+    conn = urllib3.connection.HTTPSConnection("xccb2.intel.com", 443)
+    ssl_sock = MagicMock()
+    ssl_sock.getpeercert.return_value = b"DER_CERT_DATA"
+    conn.sock = ssl_sock
+    conn._response_options = urllib3.connection._ResponseOptions(
+        request_method="GET",
+        request_url="/Documents/DocumentWorkspace.aspx?DocumentID=123",
+        preload_content=False,
+        decode_content=True,
+        enforce_content_length=True,
+    )
+    fake_httplib = MagicMock(spec=http.client.HTTPResponse)
+    fake_httplib.status = 401
+    fake_httplib.version = 11
+    fake_httplib.reason = "Unauthorized"
+    fake_httplib.msg = http.client.HTTPMessage()
+    fake_httplib.msg["WWW-Authenticate"] = "Negotiate, NTLM"
+
+    with patch.object(http.client.HTTPConnection, "getresponse", return_value=fake_httplib):
+        raw_resp = conn.getresponse()
+    raw_resp._connection = conn
+    adapter = WindowsTrustAdapter()
+    prep = requests.Request("GET", URL).prepare()
+    built = adapter.build_response(prep, raw_resp)
+    assert built.peercert == b"DER_CERT_DATA"
+
+    # Verify _SspiNegotiateAuth skips failed Negotiate and succeeds on NTLM
+    sspi_auth = _SspiNegotiateAuth()
+    schemes_tried = []
+
+    def fake_auth(response, scheme, args):
+        schemes_tried.append(scheme)
+        if scheme == "Negotiate":
+            return None
+        ok = requests.Response()
+        ok.status_code = 200
+        return ok
+
+    monkeypatch.setattr(sspi_auth, "_authenticate", fake_auth)
+    assert sspi_auth._response_hook(built).status_code == 200
+    assert schemes_tried == ["Negotiate", "NTLM"]
+
+    # Verify WindowsReader._request falls back to PowerShell if a real requests.Response stays 401
+    reader = WindowsReader()
+    resp_401 = requests.Response()
+    resp_401.status_code = 401
+    resp_401.url = URL
+    resp_401._content = b""
+    fake_session = MagicMock()
+    fake_session.get.return_value.__enter__.return_value = resp_401
+    reader.local.session = fake_session
+    monkeypatch.setattr(
+        reader,
+        "_powershell_get",
+        lambda url: {"status": 200, "url": url, "html": "<html>fallback-ok</html>"},
+    )
+    assert reader._request(URL)["html"] == "<html>fallback-ok</html>"
 
 
 def test_empty_reviewer_list_includes_only_blank_reviewers(tmp_path):
@@ -873,347 +974,6 @@ def test_windows_reader_stops_before_request_when_cancelled(monkeypatch):
     assert not calls
 
 
-def test_dashboard_displays_progress_before_completion(tmp_path, monkeypatch):
-    import time
-    import tkinter as tk
-    from threading import Event
-    from xccb_report.gui import Dashboard
-
-    monkeypatch.chdir(tmp_path)
-    original = tmp_path / "source.xlsx"
-    source(original)
-    release = Event()
-
-    def streaming_report(*args, on_progress, **kwargs):
-        on_progress(
-            {"Qualified": 1, "No": 1},
-            ("Manager, One", "Unresolved", 1, 0, 1, 0),
-            {
-                "result": "No",
-                "document": "999",
-                "title": "Streamed",
-                "manager": "Manager, One",
-                "phase": "P",
-                "submitted": None,
-                "url": URL,
-                "matches": "Person, One",
-                "reasons": "",
-            },
-        )
-        assert release.wait(
-            timeout=10
-        ), "Dashboard did not show progress before completion"
-        return report(
-            *args,
-            **kwargs,
-            now=datetime(2026, 10, 30, tzinfo=timezone.utc),
-            on_progress=on_progress,
-        )
-
-    errors = []
-    monkeypatch.setattr("xccb_report.gui.report", streaming_report)
-    monkeypatch.setattr(
-        "xccb_report.gui.messagebox.showerror",
-        lambda *args, **kwargs: errors.append(args),
-    )
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        dashboard = Dashboard(root)
-        assert dashboard.run_indicator.cget("text") == "Stopped"
-        dashboard.source.set(str(original))
-        assert not hasattr(dashboard, "month_picker")
-        dashboard.reviewers.insert("1.0", "Reviewer, One\n")
-        dashboard.start()
-        assert dashboard.run_indicator.cget("text") == "Running"
-        deadline = time.monotonic() + 5
-        while not dashboard.table.get_children() and time.monotonic() < deadline:
-            root.update()
-            time.sleep(0.01)
-        assert dashboard.running and not errors
-        assert dashboard.card_values["Qualified"].get() == "1"
-        assert dashboard.table.item(dashboard.table.get_children()[0], "values") == (
-            "Manager, One",
-            "Unresolved",
-            "1",
-            "0",
-            "1",
-            "0",
-        )
-        streamed = dashboard.documents.item(
-            dashboard.documents.get_children()[0], "values"
-        )
-        assert (
-            streamed[0] == "No"
-            and streamed[1] == "999"
-            and streamed[-1] == "Assigned by: Person, One"
-        )
-        dashboard.stop()
-        assert dashboard.cancel.is_set() and dashboard.running
-        assert dashboard.run_indicator.cget("text") == "Running"
-        release.set()
-        deadline = time.monotonic() + 10
-        while dashboard.running and time.monotonic() < deadline:
-            root.update()
-            time.sleep(0.01)
-        assert not dashboard.running and not errors
-        assert dashboard.run_indicator.cget("text") == "Stopped"
-        assert len(dashboard.table.get_children()) == 1
-        assert dashboard.table.item(dashboard.table.get_children()[0], "values") == (
-            "Manager, One",
-            "Unresolved",
-            "1",
-            "0",
-            "0",
-            "1",
-        )
-    finally:
-        release.set()
-        root.destroy()
-
-
-def test_dashboard_generates_grouped_report_in_background(tmp_path, monkeypatch):
-    import time
-    import tkinter as tk
-    from xccb_report.gui import Dashboard
-
-    monkeypatch.chdir(tmp_path)
-    original = tmp_path / "source.xlsx"
-    source(original)
-    temporary_outputs = []
-
-    def dashboard_report(source_path, output_path, *args, **kwargs):
-        temporary_outputs.append(Path(output_path))
-        return report(
-            source_path,
-            output_path,
-            *args,
-            **kwargs,
-            now=datetime(2026, 10, 30, tzinfo=timezone.utc),
-        )
-
-    monkeypatch.setattr("xccb_report.gui.report", dashboard_report)
-
-    class OfflineReader:
-        def __init__(self, **kwargs):
-            pass
-
-        def get(self, url):
-            raise OSError("offline")
-
-    monkeypatch.setattr("xccb_report.gui.WindowsReader", OfflineReader)
-    errors = []
-    monkeypatch.setattr(
-        "xccb_report.gui.messagebox.showerror",
-        lambda *args, **kwargs: errors.append(args),
-    )
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        dashboard = Dashboard(root)
-        assert not hasattr(dashboard, "settings")
-        assert not hasattr(dashboard, "output")
-        dashboard.source.set(str(original))
-        assert dashboard.run_button.cget("text") == "Process"
-        dashboard.evidence = tmp_path / "evidence"
-        dashboard.reviewers.insert("1.0", "Reviewer, One\n")
-        dashboard.start()
-        deadline = time.monotonic() + 15
-        while dashboard.running and time.monotonic() < deadline:
-            root.update()
-            time.sleep(0.01)
-        assert not dashboard.running and not errors
-        assert len(temporary_outputs) == 1 and not temporary_outputs[0].exists()
-        assert dashboard.card_values["Qualified"].get() == "1"
-        assert dashboard.status.get().startswith("DRAFT")
-        assert len(dashboard.table.get_children()) == 1
-        assert dashboard.table.item(dashboard.table.get_children()[0], "values") == (
-            "Manager, One",
-            "Unresolved",
-            "1",
-            "0",
-            "0",
-            "1",
-        )
-        from xccb_report.config import load_preferences
-
-        assert load_preferences()["reviewer_names"] == ["Reviewer, One"]
-        assert not (tmp_path / "reviewer_names.txt").exists()
-        rows = [
-            dashboard.documents.item(item, "values")
-            for item in dashboard.documents.get_children()
-        ]
-        assert len(rows) == 1 and all(
-            row[0] == "Unresolved" and row[1] == "123" and row[-2] == URL and row[-1]
-            for row in rows
-        )
-        assert (
-            dashboard.report_bytes
-            and str(dashboard.export_button.cget("state")) == "normal"
-        )
-        dashboard.documents.selection_set(dashboard.documents.get_children()[0])
-        assert dashboard.selected_url() == URL
-        dashboard.result_filter.set("Yes")
-        dashboard.render_documents()
-        assert not dashboard.documents.get_children()
-        dashboard.result_filter.set("All")
-        dashboard.render_documents()
-        dashboard.reviewers.delete("1.0", "end")
-        dashboard.reviewers.insert("1.0", "Other Reviewer\n")
-        dashboard.start()
-        deadline = time.monotonic() + 15
-        while dashboard.running and time.monotonic() < deadline:
-            root.update()
-            time.sleep(0.01)
-        assert not dashboard.running and not errors
-        assert (
-            len(temporary_outputs) == 2 and temporary_outputs[0] != temporary_outputs[1]
-        )
-        assert dashboard.card_values["Qualified"].get() == "0"
-        assert dashboard.status.get().startswith("No matching submissions")
-        assert not dashboard.table.get_children()
-        assert not dashboard.documents.get_children()
-        assert all(not path.exists() for path in temporary_outputs)
-        assert list(tmp_path.glob("*.xlsx")) == [original]
-        assert load_preferences()["reviewer_names"] == ["Other Reviewer"]
-        dashboard.source.set(str(tmp_path / "missing.xlsx"))
-        dashboard.start()
-        assert errors and "existing source workbook" in errors[0][1]
-    finally:
-        root.destroy()
-
-
-def test_dashboard_column_filters(tmp_path, monkeypatch):
-    import tkinter as tk
-    from tkinter import ttk
-    from xccb_report.gui import Dashboard
-    from xccb_report.results import document_row
-
-    monkeypatch.chdir(tmp_path)
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        dashboard = Dashboard(root)
-        rows = [
-            document_row(result, str(index), "Title", manager, phase, None, URL, "", "")
-            for index, (result, manager, phase) in enumerate(
-                (
-                    ("Yes", "Manager A", "P"),
-                    ("No", "Manager A", "Q"),
-                    ("", "Manager B", "P"),
-                    ("Yes", "", "P"),
-                )
-            )
-        ]
-        dashboard.documents_data = rows
-        dashboard.render_documents()
-
-        def visible():
-            return [
-                dashboard.documents.item(item, "values")[1]
-                for item in dashboard.documents.get_children()
-            ]
-
-        def descendants(widget):
-            for child in widget.winfo_children():
-                yield child
-                yield from descendants(child)
-
-        root.deiconify()
-        root.update()
-        popup = dashboard.open_column_filter(2)
-        widgets = list(descendants(popup))
-        next(
-            widget
-            for widget in widgets
-            if isinstance(widget, ttk.Button) and widget.cget("text") == "Select none"
-        ).invoke()
-        next(
-            widget
-            for widget in widgets
-            if isinstance(widget, ttk.Checkbutton)
-            and widget.cget("text") == "Manager A"
-        ).invoke()
-        next(
-            widget
-            for widget in widgets
-            if isinstance(widget, ttk.Button) and widget.cget("text") == "Apply"
-        ).invoke()
-        assert visible() == ["0", "1"]
-        assert dashboard.documents.heading("manager", "text").endswith("●")
-        popup = dashboard.open_column_filter(2)
-        widgets = list(descendants(popup))
-        next(widget for widget in widgets if isinstance(widget, ttk.Entry)).insert(
-            0, "MANAGER B"
-        )
-        root.update()
-        checks = [widget for widget in widgets if isinstance(widget, ttk.Checkbutton)]
-        assert [widget.cget("text") for widget in checks if widget.winfo_manager()] == [
-            "Manager B"
-        ]
-        next(
-            widget
-            for widget in widgets
-            if isinstance(widget, ttk.Button) and widget.cget("text") == "Select all"
-        ).invoke()
-        next(
-            widget
-            for widget in widgets
-            if isinstance(widget, ttk.Button) and widget.cget("text") == "Cancel"
-        ).invoke()
-        assert dashboard.column_filters == {2: {"Manager A"}}
-        assert visible() == ["0", "1"]
-        popup = dashboard.open_column_filter(2)
-        widgets = list(descendants(popup))
-        next(
-            widget
-            for widget in widgets
-            if isinstance(widget, ttk.Button) and widget.cget("text") == "Select all"
-        ).invoke()
-        next(
-            widget
-            for widget in widgets
-            if isinstance(widget, ttk.Button) and widget.cget("text") == "Apply"
-        ).invoke()
-        assert not dashboard.column_filters
-        assert visible() == ["0", "1", "2", "3"]
-        dashboard.column_filters[2] = {"Manager A"}
-        dashboard.column_filters[4] = {"P"}
-        dashboard.render_documents()
-        assert visible() == ["0"]
-        dashboard.result_filter.set("No")
-        dashboard.render_documents()
-        assert visible() == []
-        dashboard.result_filter.set("All")
-        dashboard.search.set("missing")
-        assert visible() == []
-        dashboard.search.set("")
-        assert visible() == ["0"]
-        dashboard.add_document(
-            document_row("Yes", "4", "New", "Manager B", "P", None, URL, "", "")
-        )
-        dashboard.add_document(
-            document_row("Yes", "5", "New", "Manager A", "P", None, URL, "", "")
-        )
-        assert visible() == ["0", "5"]
-        dashboard.clear_document_filters()
-        assert visible() == ["0", "1", "2", "3", "4", "5"]
-        dashboard.column_filters[0] = {"Unresolved"}
-        dashboard.render_documents()
-        assert visible() == ["2"]
-        dashboard.column_filters = {2: {""}}
-        dashboard.render_documents()
-        assert visible() == ["3"]
-        dashboard.column_filters = {2: set()}
-        dashboard.render_documents()
-        assert visible() == []
-        dashboard.clear_document_filters()
-        assert not dashboard.column_filters
-        assert dashboard.documents.heading("manager", "text").endswith("▾")
-    finally:
-        root.destroy()
-
-
 def test_json_preferences_import_names_once_and_preserve_other_settings(tmp_path):
     from xccb_report.config import load_preferences, save_preferences
     from xccb_report.organizations import load_settings, save_settings
@@ -1223,12 +983,9 @@ def test_json_preferences_import_names_once_and_preserve_other_settings(tmp_path
     save_settings(["04643"])
     assert load_preferences(legacy)["reviewer_names"] == ["Doe, Jane"]
     legacy.write_text("Other Person\n", encoding="utf-8")
-    save_preferences(
-        {"column_filters": {"Phase": {"mode": "value", "values": ["Final"]}}}
-    )
+    save_preferences({"reviewer_names": ["Doe, Jane"]})
     preferences = load_preferences(legacy)
     assert preferences["reviewer_names"] == ["Doe, Jane"]
-    assert preferences["column_filters"]["Phase"]["values"] == ["Final"]
     assert load_settings()["organization_codes"] == ["04643"]
 
 
@@ -1239,7 +996,7 @@ def test_json_preferences_need_no_organization_fields(tmp_path):
     path = user_directory() / "settings.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps({"reviewer_names": ["Doe, Jane"], "column_filters": {}}),
+        json.dumps({"reviewer_names": ["Doe, Jane"]}),
         encoding="utf-8",
     )
     assert load_preferences()["reviewer_names"] == ["Doe, Jane"]
@@ -1263,175 +1020,6 @@ def test_reviewer_txt_persists_names_and_overrides_config(tmp_path):
     assert load_config(config_path)["reviewer_names"] == ["New Reviewer"]
     assert load_config(config_path)["assigned_by_names"] == ["New Reviewer"]
     assert parse_names("\n \n") == []
-
-
-def test_dashboard_loads_legacy_names_once_then_reloads_json(tmp_path, monkeypatch):
-    import tkinter as tk
-    from xccb_report.config import save_preferences
-    from xccb_report.gui import Dashboard
-
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "reviewer_names.txt"
-    path.write_text("Doe, Jane\nSmith, Alex\n", encoding="utf-8")
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        dashboard = Dashboard(root)
-        assert dashboard.reviewers.get("1.0", "end").strip() == "Doe, Jane\nSmith, Alex"
-        save_preferences({"reviewer_names": ["New Reviewer"]})
-        dashboard.reload_reviewers()
-        assert dashboard.reviewers.get("1.0", "end").strip() == "New Reviewer"
-        root.deiconify()
-        for width, height in ((1000, 680), (800, 600)):
-            root.geometry(f"{width}x{height}")
-            root.update()
-            table_height = dashboard.documents.winfo_height()
-            assert table_height > height / 2 - 60
-            for widget in (
-                dashboard.documents,
-                dashboard.reviewers,
-                dashboard.run_button,
-                dashboard.export_button,
-            ):
-                assert widget.winfo_rootx() >= root.winfo_rootx()
-                assert widget.winfo_rooty() >= root.winfo_rooty()
-                assert (
-                    widget.winfo_rootx() + widget.winfo_width()
-                    <= root.winfo_rootx() + root.winfo_width()
-                )
-                assert (
-                    widget.winfo_rooty() + widget.winfo_height()
-                    <= root.winfo_rooty() + root.winfo_height()
-                )
-    finally:
-        root.destroy()
-
-
-def test_dashboard_date_filters_persist_by_name_and_ignore_missing_columns(
-    tmp_path, monkeypatch
-):
-    import tkinter as tk
-    from tkinter import ttk
-    from xccb_report.config import load_preferences, save_preferences
-    from xccb_report.gui import Dashboard
-    from xccb_report.results import document_row
-
-    monkeypatch.chdir(tmp_path)
-    save_preferences(
-        {
-            "reviewer_names": ["Doe, Jane"],
-            "column_filters": {
-                "Submitted": {"mode": "month", "values": ["2026-10"]},
-                "Missing workbook column": {"mode": "value", "values": ["irrelevant"]},
-            },
-        }
-    )
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        dashboard = Dashboard(root)
-        dashboard.documents_data = [
-            document_row(
-                "Yes",
-                "1",
-                "Title",
-                "Manager",
-                "Final",
-                datetime(2026, 10, 1),
-                URL,
-                "",
-                "",
-            ),
-            document_row(
-                "Yes",
-                "2",
-                "Title",
-                "Manager",
-                "Final",
-                datetime(2026, 10, 12),
-                URL,
-                "",
-                "",
-            ),
-            document_row(
-                "Yes",
-                "3",
-                "Title",
-                "Manager",
-                "Final",
-                datetime(2026, 9, 1),
-                URL,
-                "",
-                "",
-            ),
-        ]
-        dashboard.render_documents()
-        assert len(dashboard.documents.get_children()) == 2
-        assert set(dashboard.column_filters) == {6}
-        dashboard.date_modes[6] = "day"
-        dashboard.column_filters[6] = {"2026-10-12"}
-        dashboard.save_table_filters()
-        dashboard.render_documents()
-        assert len(dashboard.documents.get_children()) == 1
-        assert load_preferences()["column_filters"]["Submitted"] == {
-            "mode": "day",
-            "values": ["2026-10-12"],
-        }
-        root.deiconify()
-        root.update()
-        popup = dashboard.open_column_filter(6)
-        picker = next(
-            widget
-            for widget in popup.winfo_children()
-            if isinstance(widget, ttk.Combobox)
-        )
-        selection_buttons = next(
-            widget
-            for widget in popup.winfo_children()
-            if any(
-                isinstance(child, ttk.Button) and child.cget("text") == "Select all"
-                for child in widget.winfo_children()
-            )
-        )
-        assert picker.grid_info()["row"] == selection_buttons.grid_info()["row"]
-        root.update_idletasks()
-        assert (
-            picker.winfo_rootx()
-            >= selection_buttons.winfo_rootx() + selection_buttons.winfo_width()
-        )
-        visible_columns = (
-            "result",
-            "submitted",
-            "manager",
-            "organization",
-            "reviewers",
-            "activity",
-            "phase",
-            "title",
-            "url",
-            "notes",
-        )
-        assert tuple(dashboard.documents.cget("displaycolumns")) == visible_columns
-        picker.set("Month")
-        picker.event_generate("<<ComboboxSelected>>")
-        root.update()
-        assert dashboard.date_modes[6] == "month"
-        assert 6 not in dashboard.column_filters
-        dashboard.close_column_filter()
-        original = tmp_path / "source.xlsx"
-        source(original)
-        dashboard.configure_workbook_columns(original)
-        assert tuple(dashboard.documents.cget("displaycolumns")) == tuple(
-            column for column in visible_columns if column != "activity"
-        )
-        restarted = tk.Toplevel(root)
-        second = Dashboard(restarted)
-        assert second.date_modes[6] == "month"
-        assert 6 not in second.column_filters
-        assert second.reviewers.get("1.0", "end").strip() == "Doe, Jane"
-        restarted.destroy()
-    finally:
-        root.destroy()
 
 
 def test_report_retains_existing_exe_features_with_new_phase_position(tmp_path, monkeypatch):
@@ -1465,64 +1053,6 @@ def test_report_retains_existing_exe_features_with_new_phase_position(tmp_path, 
     book.close()
 
 
-@pytest.mark.parametrize("with_activity", [False, True])
-def test_dashboard_phase_follows_activity_without_losing_features(tmp_path, monkeypatch, with_activity):
-    import tkinter as tk
-    from xccb_report.gui import Dashboard, DOCUMENT_COLUMNS
-    from xccb_report.results import document_row
-
-    monkeypatch.chdir(tmp_path)
-    original = tmp_path / "source.xlsx"
-    source(original)
-    if with_activity:
-        book = load_workbook(original)
-        book.active["AQ3"] = "Activity Status"
-        book.active["AQ4"] = "Approved"
-        book.save(original)
-        book.close()
-    root = tk.Tk()
-    try:
-        dashboard = Dashboard(root)
-        dashboard.configure_workbook_columns(original)
-        visible = tuple(dashboard.documents.cget("displaycolumns"))
-        assert visible[:2] == ("result", "submitted")
-        assert "reviewers" in visible
-        if with_activity:
-            assert visible[visible.index("activity") + 1] == "phase"
-        else:
-            assert "activity" not in visible and "phase" in visible
-        phase = "ATM PCS Post TFC - Control Limit/RFC "
-        dashboard.documents_data = [
-            document_row("Yes", "123", "Zulu", "Manager", phase, None, URL, "", "", activity="Approved", reviewers="Reviewer, One"),
-            document_row("No", "456", "Alpha", "Manager", "Preliminary ", None, URL.replace("123", "456"), "", "", activity="Cancelled", reviewers="Reviewer, Two"),
-        ]
-        dashboard.render_documents()
-        title = next(index for index, column in enumerate(DOCUMENT_COLUMNS) if column[0] == "title")
-        dashboard.toggle_document_sort(title)
-        items = dashboard.documents.get_children()
-        assert [dashboard.documents.set(item, "title") for item in items] == ["Alpha", "Zulu"]
-        assert dashboard.documents.set(items[1], "phase") == phase
-        assert dashboard.documents.set(items[1], "reviewers") == "Reviewer, One"
-        dashboard.toggle_document_sort(title)
-        assert [dashboard.documents.set(item, "title") for item in dashboard.documents.get_children()] == ["Zulu", "Alpha"]
-        root.update()
-        dashboard.documents.xview_moveto(1)
-        root.update()
-        if with_activity:
-            assert dashboard.activity_labels
-            for item, label in dashboard.activity_labels.items():
-                result = dashboard.documents.set(item, "result")
-                tag = "yes" if result == "Yes" else "no"
-                assert label.cget("background") == str(dashboard.documents.tag_configure(tag, "background"))
-                assert label.cget("font") == str(dashboard.pending_font)
-                assert label.cget("foreground") == ("#1E7B34" if result == "Yes" else "#B3261E")
-        phase_index = next(index for index, column in enumerate(DOCUMENT_COLUMNS) if column[0] == "phase")
-        dashboard.open_column_filter(phase_index)
-        assert dashboard.filter_popup is not None
-    finally:
-        root.destroy()
-
-
 def test_all_dates_processing_does_not_change_default_cli_month(tmp_path):
     original = tmp_path / "source.xlsx"
     source(original)
@@ -1536,38 +1066,86 @@ def test_all_dates_processing_does_not_change_default_cli_month(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "missing, column", [("Phase", "phase"), ("Document Submitted", "submitted")]
+    "earlier_date, latest_date",
+    [
+        ("11/6/2026 1:08:32 AM", "11/9/2026 9:08:31 PM"),
+        ("11/6/2026 9:08:31 PM", "11/10/2026 7:40:10 PM"),
+    ],
 )
-def test_missing_optional_workbook_columns_are_hidden_and_not_filtered(
-    tmp_path, monkeypatch, missing, column
+def test_deduplication_retains_latest_activity_start_date_over_earlier_cancelled(
+    tmp_path, monkeypatch, earlier_date, latest_date
 ):
-    import tkinter as tk
-    from xccb_report.config import save_preferences
-    from xccb_report.gui import Dashboard, DOCUMENT_COLUMNS
-    from xccb_report.results import read_results
-
-    monkeypatch.chdir(tmp_path)
     original, output = tmp_path / "source.xlsx", tmp_path / "report.xlsx"
     source(original)
     book = load_workbook(original)
-    index = next(cell.column for cell in book.active[3] if cell.value == missing)
-    book.active.delete_cols(index)
+    sheet = book.active
+    sheet["AQ3"] = "Activity Status"
+    sheet["AR3"] = "Activity Start Date"
+    sheet["F4"] = sheet["F5"] = datetime(2026, 11, 1)
+    sheet["C4"] = ""
+    sheet["AQ4"] = "Cancelled"
+    sheet["AR4"] = earlier_date
+    sheet["C5"] = "Reviewer, One"
+    sheet["AQ5"] = "Approved"
+    sheet["AR5"] = latest_date
     book.save(original)
     book.close()
-    title = next(title for name, title, _ in DOCUMENT_COLUMNS if name == column)
-    save_preferences(
-        {"column_filters": {title: {"mode": "value", "values": ["not present"]}}}
+
+    monkeypatch.setattr(
+        "xccb_report.pipeline.load_evidence",
+        lambda *args: ([{"assigned_by": "Person, One"}], True, "Validated", "local-evidence"),
     )
-    counts = report(original, output, config(), tmp_path, all_dates=True)
-    assert counts["Qualified"] == 2
-    root = tk.Tk()
-    root.withdraw()
+    counts = report(
+        original,
+        output,
+        config(),
+        tmp_path,
+        now=datetime(2026, 11, 15, tzinfo=timezone.utc),
+    )
+    assert counts.get("Qualified", 0) == 1
+    book = load_workbook(output)
     try:
-        dashboard = Dashboard(root)
-        dashboard.configure_workbook_columns(original)
-        dashboard.documents_data = read_results(output)[2]
-        dashboard.render_documents()
-        assert column not in dashboard.documents.cget("displaycolumns")
-        assert len(dashboard.documents.get_children()) == 2
+        audit_rows = {
+            row[0]: row for row in book["Audit"].iter_rows(min_row=2, values_only=True)
+        }
+        assert audit_rows[4][3] == "Duplicate"
+        assert audit_rows[5][3] == "Qualified"
     finally:
-        root.destroy()
+        book.close()
+
+
+def test_deduplication_latest_admin_row_with_unlisted_reviewer_supersedes_stale_cancelled_row(
+    tmp_path, monkeypatch
+):
+    original, output = tmp_path / "source.xlsx", tmp_path / "report.xlsx"
+    source(original)
+    book = load_workbook(original)
+    sheet = book.active
+    sheet["AQ3"] = "Activity Status"
+    sheet["AR3"] = "Activity Start Date"
+    sheet["C4"] = ""
+    sheet["AQ4"] = "Cancelled"
+    sheet["AR4"] = "10/13/2026 10:52:00 AM"
+    sheet["C5"] = "Unlisted, Person"
+    sheet["AQ5"] = "Approved"
+    sheet["AR5"] = "10/24/2026 12:21:00 AM"
+    book.save(original)
+    book.close()
+
+    counts = report(
+        original,
+        output,
+        config(),
+        tmp_path,
+        now=datetime(2026, 10, 30, tzinfo=timezone.utc),
+    )
+    assert counts.get("Qualified", 0) == 0
+    book = load_workbook(output)
+    try:
+        audit_rows = {
+            row[0]: row for row in book["Audit"].iter_rows(min_row=2, values_only=True)
+        }
+        assert audit_rows[4][3] == "Duplicate"
+        assert audit_rows[5][3] == "Excluded"
+    finally:
+        book.close()

@@ -1,12 +1,16 @@
 """Windows-integrated, GET-only access to the observed xCCB HTML pages."""
 
 from datetime import datetime, timezone
+import base64
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
+import struct
 import subprocess
 from threading import Lock, local
 import time
@@ -15,9 +19,19 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from bs4 import BeautifulSoup, Comment
 import requests
 from requests.adapters import HTTPAdapter
+from requests.auth import AuthBase
 
 from .actions import workspace_identity
 from .evidence import inspect_saved, write_json
+
+_SHA384_OIDS = {
+    bytes.fromhex("2a864886f70d01010c"),  # sha384WithRSAEncryption
+    bytes.fromhex("2a8648ce3d040303"),  # ecdsa-with-SHA384
+}
+_SHA512_OIDS = {
+    bytes.fromhex("2a864886f70d01010d"),  # sha512WithRSAEncryption
+    bytes.fromhex("2a8648ce3d040304"),  # ecdsa-with-SHA512
+}
 
 PS_GET = r"""
 $ErrorActionPreference = 'Stop'
@@ -34,15 +48,187 @@ try {
 """
 
 
+def _der_read_tlv(data, offset):
+    tag = data[offset]
+    length = data[offset + 1]
+    pos = offset + 2
+    if length & 0x80:
+        nbytes = length & 0x7F
+        length = int.from_bytes(data[pos : pos + nbytes], "big")
+        pos += nbytes
+    return tag, pos, length
+
+
+def _cert_cbt_digest(der_bytes):
+    """Compute RFC 5929 section 4.1 tls-server-end-point certificate digest."""
+    try:
+        tag, pos, _ = _der_read_tlv(der_bytes, 0)
+        if tag == 0x30:
+            _, tbs_pos, tbs_len = _der_read_tlv(der_bytes, pos)
+            alg_tag, alg_pos, _ = _der_read_tlv(der_bytes, tbs_pos + tbs_len)
+            if alg_tag == 0x30:
+                oid_tag, oid_pos, oid_len = _der_read_tlv(der_bytes, alg_pos)
+                if oid_tag == 0x06:
+                    oid = bytes(der_bytes[oid_pos : oid_pos + oid_len])
+                    if oid in _SHA384_OIDS:
+                        return hashlib.sha384(der_bytes).digest()
+                    if oid in _SHA512_OIDS:
+                        return hashlib.sha512(der_bytes).digest()
+    except (IndexError, ValueError):
+        pass
+    return hashlib.sha256(der_bytes).digest()
+
+
 class WindowsTrustAdapter(HTTPAdapter):
     def __init__(self):
         self.context = ssl.create_default_context()
         super().__init__(max_retries=0)
 
     def build_connection_pool_key_attributes(self, request, verify, cert=None):
-        host, options = super().build_connection_pool_key_attributes(request, verify, cert)
+        host, options = super().build_connection_pool_key_attributes(
+            request, verify, cert
+        )
         options["ssl_context"] = self.context
         return host, options
+
+    def build_response(self, req, resp):
+        response = super().build_response(req, resp)
+        peercert = getattr(resp, "peercert", None)
+        if peercert is None:
+            conn = getattr(resp, "_connection", None)
+            sock = getattr(conn, "sock", None)
+            if sock is not None and hasattr(sock, "getpeercert"):
+                try:
+                    peercert = sock.getpeercert(binary_form=True)
+                except (AttributeError, ValueError, ssl.SSLError, OSError):
+                    peercert = None
+        response.peercert = peercert
+        return response
+
+
+class _SspiNegotiateAuth(AuthBase):
+    """Windows SSPI Negotiate/NTLM auth compatible with urllib3 2.x and EPA channel bindings."""
+
+    def __init__(self):
+        self._host = None
+
+    def _spn(self, url):
+        if self._host is None:
+            host = urlparse(url).hostname or ""
+            try:
+                canon = socket.getaddrinfo(host, None, 0, 0, 0, socket.AI_CANONNAME)[0][
+                    3
+                ]
+                if canon:
+                    host = canon
+            except OSError:
+                pass
+            self._host = host
+        return f"HTTP/{self._host}"
+
+    def _channel_binding_buffer(self, win32security, sspicon, max_token, peercert):
+        if not peercert:
+            return None
+        appdata = b"tls-server-end-point:" + _cert_cbt_digest(peercert)
+        buf = win32security.PySecBufferType(max_token, sspicon.SECBUFFER_CHANNEL_BINDINGS)
+        buf.Buffer = struct.pack(
+            f"<IIIIIIII{len(appdata)}s", 0, 0, 0, 0, 0, 0, len(appdata), 32, appdata
+        )
+        return buf
+
+    def _authenticate(self, response, scheme, args):
+        import pywintypes
+        import sspi
+        import sspicon
+        import win32security
+
+        try:
+            pkg_info = win32security.QuerySecurityPackageInfo(scheme)
+            client = sspi.ClientAuth(scheme, targetspn=self._spn(response.request.url))
+            peercert = getattr(response, "peercert", None)
+            sec_buffer = win32security.PySecBufferDescType()
+            cbt = self._channel_binding_buffer(
+                win32security, sspicon, pkg_info["MaxToken"], peercert
+            )
+            if cbt is not None:
+                sec_buffer.append(cbt)
+            _, auth = client.authorize(sec_buffer)
+        except pywintypes.error as exc:
+            logging.debug("SSPI %s initial token unavailable: %s", scheme, exc)
+            return None
+
+        response.content
+        response.raw.release_conn()
+        req = response.request.copy()
+        if response.headers.get("set-cookie"):
+            req.headers["Cookie"] = response.headers["set-cookie"]
+        req.headers["Authorization"] = (
+            f"{scheme} {base64.b64encode(auth[0].Buffer).decode('ascii')}"
+        )
+        response2 = response.connection.send(req, **(dict(args, stream=False)))
+        if response2.status_code != 401:
+            response2.history.append(response)
+            return response2
+
+        match = re.search(
+            rf"\b{re.escape(scheme)}\s+([A-Za-z0-9+/=]+)",
+            response2.headers.get("WWW-Authenticate", ""),
+            re.I,
+        )
+        if not match:
+            response2.history.append(response)
+            return response2
+
+        try:
+            peercert2 = getattr(response2, "peercert", None) or peercert
+            sec_buffer2 = win32security.PySecBufferDescType()
+            cbt2 = self._channel_binding_buffer(
+                win32security, sspicon, pkg_info["MaxToken"], peercert2
+            )
+            if cbt2 is not None:
+                sec_buffer2.append(cbt2)
+            token_buf = win32security.PySecBufferType(
+                pkg_info["MaxToken"], sspicon.SECBUFFER_TOKEN
+            )
+            token_buf.Buffer = base64.b64decode(match.group(1))
+            sec_buffer2.append(token_buf)
+            _, auth2 = client.authorize(sec_buffer2)
+        except (pywintypes.error, ValueError) as exc:
+            logging.debug("SSPI %s challenge response failed: %s", scheme, exc)
+            response2.history.append(response)
+            return response2
+
+        response2.content
+        response2.raw.release_conn()
+        req2 = response2.request.copy()
+        if response2.headers.get("set-cookie"):
+            req2.headers["Cookie"] = response2.headers["set-cookie"]
+        req2.headers["Authorization"] = (
+            f"{scheme} {base64.b64encode(auth2[0].Buffer).decode('ascii')}"
+        )
+        response3 = response2.connection.send(req2, **args)
+        response3.history.extend((response, response2))
+        return response3
+
+    def _response_hook(self, response, **kwargs):
+        if response.status_code != 401 or "Authorization" in response.request.headers:
+            return response
+        current = response
+        for scheme in ("Negotiate", "NTLM"):
+            offered = current.headers.get("WWW-Authenticate", "")
+            if scheme.lower() not in offered.lower():
+                continue
+            updated = self._authenticate(current, scheme, kwargs)
+            if updated is not None:
+                if updated.status_code != 401:
+                    return updated
+                current = updated
+        return current
+
+    def __call__(self, request):
+        request.headers["Connection"] = "Keep-Alive"
+        request.register_hook("response", self._response_hook)
+        return request
 
 
 class WindowsReader:
@@ -63,27 +249,46 @@ class WindowsReader:
         self.sessions.clear()
         self.local = local()
 
+    def _powershell_get(self, url):
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS_GET],
+            env=dict(os.environ, XCCB_READ_URL=url),
+            capture_output=True,
+            timeout=35,
+            encoding="utf-8",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode:
+            raise OSError("Windows HTTP reader failed")
+        return json.loads(result.stdout.lstrip("\ufeff"))
+
     def _request(self, url):
         if self.transport == "powershell":
-            result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS_GET],
-                env=dict(os.environ, XCCB_READ_URL=url), capture_output=True,
-                timeout=35, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if result.returncode:
-                raise OSError("Windows HTTP reader failed")
-            return json.loads(result.stdout.lstrip("\ufeff"))
+            return self._powershell_get(url)
         if not hasattr(self.local, "session"):
             from requests_negotiate_sspi import HttpNegotiateAuth
 
+            auth = HttpNegotiateAuth()
+            if isinstance(auth, AuthBase):
+                auth = _SspiNegotiateAuth()
             session = requests.Session()
-            session.auth = HttpNegotiateAuth()
+            session.auth = auth
             session.mount("https://", WindowsTrustAdapter())
             self.local.session = session
             with self.lock:
                 self.sessions.append(session)
         with self.local.session.get(url, allow_redirects=False, timeout=(10, 25)) as response:
-            return {"status": response.status_code, "url": response.url, "html": response.text}
+            if response.status_code == 401 and isinstance(response, requests.Response):
+                logging.debug(
+                    "Session SSPI returned HTTP 401 for %s; retrying with PowerShell reader",
+                    url,
+                )
+                return self._powershell_get(url)
+            return {
+                "status": response.status_code,
+                "url": response.url,
+                "html": response.text,
+            }
 
     def check_cancel(self):
         if self.cancel is not None and self.cancel.is_set():

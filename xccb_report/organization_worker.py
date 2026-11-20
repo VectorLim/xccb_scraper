@@ -87,13 +87,15 @@ def main():
         return 0
     except Exception as exc:
         codes = sorted(set(re.findall(r"(?:ORA|DPI|DPY)-\d+", str(exc))))
+        missing = getattr(exc, "name", "") if isinstance(exc, ImportError) else ""
+        detail = ", ".join(part for part in [missing, *codes] if part)
         respond(
             {
-                    "error": "DataSyncX HR lookup failed: "
-                    + type(exc).__name__
-                    + (" (" + ", ".join(codes) + ")" if codes else "")
-                    + "; check DataSyncX Python, Oracle client/TNS and corporate network access"
-                }
+                "error": "DataSyncX HR lookup failed: "
+                + type(exc).__name__
+                + (f" ({detail})" if detail else "")
+                + "; check DataSyncX Python, Oracle client/TNS and corporate network access"
+            }
         )
         return 2
 

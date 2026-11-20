@@ -218,3 +218,221 @@ def test_worker_loss_fails_job_and_reaps_artifacts(app, workbook, monkeypatch):
     now += web.RESULT_SECONDS
     assert browser.get(url).status_code == 404
     assert browser.get("/api/status").json["active_jobs"] == 0
+
+
+def test_long_poll_claim_and_revision_wakeup_and_cancellation(app, workbook):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    browser, other, worker = (app.test_client() for _ in range(3))
+    browser.get("/")
+    other.get("/")
+    worker.post("/worker/claim", headers=WORKER)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claim_future = pool.submit(
+            lambda: app.test_client().post("/worker/claim?wait=5", headers=WORKER)
+        )
+        time.sleep(0.08)
+        started = time.perf_counter()
+        key = submit(browser, workbook).json["id"]
+        claimed = claim_future.result(timeout=2)
+        elapsed_claim = time.perf_counter() - started
+
+    assert claimed.status_code == 200
+    assert claimed.json["id"] == key
+    assert elapsed_claim < 1.0
+
+    initial = browser.get(f"/api/jobs/{key}").json
+    rev = initial["revision"]
+
+    def wait_for_progress():
+        with browser.session_transaction():
+            pass
+        return browser.get(f"/api/jobs/{key}?revision={rev}&wait=5")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        poll_future = pool.submit(wait_for_progress)
+        time.sleep(0.08)
+        started = time.perf_counter()
+        resp = worker.post(
+            f"/worker/jobs/{key}/progress",
+            headers=WORKER,
+            json={
+                "processed": 3,
+                "total": 10,
+                "stage": "checking",
+                "counts": {"Qualified": 3, "Yes": 2, "No": 1},
+            },
+        )
+        assert resp.status_code == 204
+        updated = poll_future.result(timeout=2).json
+        elapsed_poll = time.perf_counter() - started
+
+    assert elapsed_poll < 1.0
+    assert updated["processed"] == 3
+    assert updated["total"] == 10
+    assert updated["stage"] == "checking"
+    assert updated["counts"] == {"Qualified": 3, "Yes": 2, "No": 1}
+    assert updated["revision"] > rev
+
+    # Cancellation requires X-Report-Request header and matching session owner
+    assert browser.post(f"/api/jobs/{key}/cancel").status_code == 403
+    assert other.post(f"/api/jobs/{key}/cancel", headers=BROWSER).status_code == 404
+    cancelled = browser.post(f"/api/jobs/{key}/cancel", headers=BROWSER)
+    assert cancelled.status_code == 200
+    assert cancelled.json["state"] == "cancelled"
+    assert (
+        worker.post(
+            f"/worker/jobs/{key}/progress", headers=WORKER, json={"processed": 4}
+        ).status_code
+        == 404
+    )
+    # Same browser session can immediately submit a fresh workbook after cancelling
+    resubmitted = submit(browser, workbook)
+    assert resubmitted.status_code == 202
+
+
+def test_gzip_compression_and_strict_csp_assets(app, workbook, tmp_path):
+    import gzip
+    from pathlib import Path
+
+    client = app.test_client()
+    raw_page = client.get("/")
+    assert raw_page.status_code == 200
+    assert "Content-Encoding" not in raw_page.headers
+
+    gz_page = client.get("/", headers={"Accept-Encoding": "gzip, deflate"})
+    assert gz_page.status_code == 200
+    assert gz_page.headers["Content-Encoding"] == "gzip"
+    assert "Accept-Encoding" in gz_page.headers["Vary"]
+    html = gzip.decompress(gz_page.data).decode("utf-8")
+    assert "xCCB Flawless Submission Report" in html
+    assert " style=" not in html
+    assert "<style" not in html
+
+    css_path = Path(web.__file__).parent / "static" / "report.css"
+    js_path = Path(web.__file__).parent / "static" / "report.js"
+    css = css_path.read_text(encoding="utf-8")
+    js = js_path.read_text(encoding="utf-8")
+    assert "data:" not in css
+    assert ".col-resizer" in css
+    assert ".style." not in js
+    assert "xccb-doc-col-widths" in js
+    assert "new FormData(form)" not in js
+    assert 'formData.append("workbook"' in js
+
+    import re
+
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    js_ids = set(re.findall(r'\belement\("([^"]+)"\)', js))
+    aria_refs = set(re.findall(r'\baria-(?:controls|labelledby)="([^"]+)"', html))
+    assert js_ids <= html_ids
+    assert aria_refs <= html_ids
+
+
+def test_worker_syncs_default_names_and_seeds_exact_org_cache(
+    app, workbook, tmp_path, monkeypatch
+):
+    desktop_root = tmp_path / "desktop-local"
+    monkeypatch.setenv("LOCALAPPDATA", str(desktop_root))
+    seed_cache = OrganizationCache()
+    seed_cache.resolve(
+        ["Sample Manager"],
+        batch_query=lambda names: {
+            "sample manager": [
+                {
+                    "name": "Sample Manager",
+                    "wwid": "99999",
+                    "organization_code": "04643",
+                    "organization": "Seeded Org",
+                }
+            ]
+        },
+    )
+    seed_bytes = seed_cache.path.read_bytes()
+
+    browser, worker = app.test_client(), app.test_client()
+    assert (
+        worker.post(
+            "/worker/claim",
+            headers=WORKER,
+            json={"default_names": [" Tansmore, Arlene ", "Tran, Lan Anh", "tansmore, arlene"]},
+        ).status_code
+        == 204
+    )
+    status = browser.get("/api/status").json
+    assert status["default_names"] == ["Tansmore, Arlene", "Tran, Lan Anh"]
+    page = browser.get("/").data.decode("utf-8")
+    assert "Tansmore, Arlene\nTran, Lan Anh" in page
+
+    class Reader:
+        metrics = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, url):
+            if url == URL:
+                return (
+                    '<div id="View_DocumentTitleCell">'
+                    '<a onclick="ViewOnlineDocument()">Whitepaper.docx</a></div>'
+                    '<iframe id="iFrameActions" '
+                    'src="DocumentComponents.aspx?Component=Actions&amp;DocumentID=123"></iframe>'
+                )
+            return (
+                '<div>Actions</div><table class="action-panel"><tr><td>'
+                '<a href="/Actions/CompleteDocumentAction.aspx?ActionID=1&amp;DocumentID=123">Action</a>'
+                "<span>Assigned By: <b>Business Rule</b></span></td></tr></table>"
+            )
+
+    monkeypatch.setattr(web_worker, "WindowsReader", Reader)
+    monkeypatch.setattr(
+        "xccb_report.organizations.query_directory_batch",
+        lambda *args: pytest.fail("Seeded exact cache should satisfy lookup without Oracle query"),
+    )
+    directory = tmp_path / "worker-seeded"
+    directory.mkdir()
+    (directory / "source.xlsx").write_bytes(workbook.read_bytes())
+    (directory / "job.json").write_text(
+        json.dumps({"id": "job1", "names": ["Reviewer"], "config": DEFAULTS}),
+        encoding="utf-8",
+    )
+    web_worker.generate(directory)
+    assert seed_cache.path.read_bytes() == seed_bytes
+    view = web.report_view(directory / "report.xlsx")
+    assert view["documents"][0][:6] == (
+        "Yes",
+        "123",
+        "Sample Manager",
+        "Seeded Org",
+        "Final",
+        "Whitepaper.docx",
+    )
+
+
+def test_docker_packaging_manifests_and_defusedxml_guard(monkeypatch):
+    from pathlib import Path
+
+    root = Path(web.__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    reqs = (root / "requirements.txt").read_text(encoding="utf-8")
+    reqs_web = (root / "requirements-web.txt").read_text(encoding="utf-8")
+    dockerignore = (root / ".dockerignore").read_text(encoding="utf-8")
+
+    assert "COPY requirements.txt requirements-web.txt ./" in dockerfile
+    assert "!requirements.txt" in dockerignore and "!requirements-web.txt" in dockerignore
+    assert "defusedxml==0.7.1" in reqs
+    assert 'pywin32>=308; sys_platform == "win32"' in reqs
+    assert 'requests-negotiate-sspi==0.5.2; sys_platform == "win32"' in reqs
+    assert "-r requirements.txt" in reqs_web
+    assert 'gunicorn==27.0.1; sys_platform != "win32"' in reqs_web
+    assert "create_app()" in dockerfile
+
+    monkeypatch.setattr(web, "DEFUSEDXML", False)
+    with pytest.raises(ValueError, match="defusedxml"):
+        web.create_app({"TESTING": True})
+
+
+
+

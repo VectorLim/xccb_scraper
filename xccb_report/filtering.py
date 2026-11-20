@@ -2,10 +2,13 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 import re
 
 from openpyxl.utils.datetime import from_excel
+
+_zone = lru_cache(maxsize=16)(ZoneInfo)
 
 PHASE_RULE = (
     "All phases except values containing WLA or LSI modification (case-insensitive)"
@@ -29,13 +32,60 @@ def reviewer_match(value, names):
     return not value or any(name and name in value for name in map(normalized, names))
 
 
+_ACTIVITY_DATETIME_FORMATS = (
+    "%m/%d/%Y %I:%M:%S %p",
+    "%m/%d/%Y %I:%M %p",
+    "%m/%d/%Y %H:%M:%S",
+    "%m/%d/%Y %H:%M",
+    "%m/%d/%Y",
+)
+
+
+def activity_start_datetime(value, epoch, timezone):
+    """Parse optional Activity Start Date into a naive business-timezone datetime, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            value = from_excel(value, epoch)
+        except (OverflowError, ValueError):
+            return None
+    if isinstance(value, datetime):
+        return (
+            value.astimezone(_zone(timezone)).replace(tzinfo=None)
+            if value.tzinfo
+            else value
+        )
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        if not text:
+            return None
+        for fmt in _ACTIVITY_DATETIME_FORMATS:
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return (
+            parsed.astimezone(_zone(timezone)).replace(tzinfo=None)
+            if parsed.tzinfo
+            else parsed
+        )
+    return None
+
+
 def submitted_date(value, epoch, timezone):
     if isinstance(value, bool):
         raise ValueError("Invalid submitted date")
     if isinstance(value, (int, float)):
         value = from_excel(value, epoch)
     if isinstance(value, datetime):
-        return (value.astimezone(ZoneInfo(timezone)) if value.tzinfo else value).date()
+        return (value.astimezone(_zone(timezone)) if value.tzinfo else value).date()
     if isinstance(value, date):
         return value
     if isinstance(value, str):
@@ -50,7 +100,7 @@ def submitted_date(value, epoch, timezone):
 
 def month_bounds(now, timezone, reporting_month=None):
     if reporting_month is None:
-        local = now.astimezone(ZoneInfo(timezone))
+        local = now.astimezone(_zone(timezone))
     else:
         if not isinstance(reporting_month, str) or not re.fullmatch(
             r"[0-9]{4}-(0[1-9]|1[0-2])", reporting_month

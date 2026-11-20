@@ -18,17 +18,22 @@ def write_json(path, value):
     temp.replace(path)
 
 
+def _parse_html(raw):
+    soup = BeautifulSoup(raw.decode("utf-8-sig"), "html.parser")
+    title = soup.find(id="xccb-document-title")
+    return soup, (title.get_text(" ", strip=True) if title else "")
+
+
 def inspect_saved(path, url):
     doc_id, canonical = workspace_identity(url)
     path = Path(path).resolve()
     raw = path.read_bytes()
-    soup = BeautifulSoup(raw.decode("utf-8-sig"), "html.parser")
+    soup, document_title = _parse_html(raw)
     actions, errors = parse_actions(soup, doc_id)
-    title = soup.find(id="xccb-document-title")
     return {
         "document_id": doc_id,
         "workspace_url": canonical,
-        "document_title": title.get_text(" ", strip=True) if title else "",
+        "document_title": document_title,
         "captured_at": datetime.fromtimestamp(
             path.stat().st_mtime, timezone.utc
         ).isoformat(),
@@ -71,10 +76,7 @@ def _read_evidence(path, doc_id, config, now):
 def load_document_title(directory, doc_id, config, now):
     try:
         _, raw = _read_evidence(Path(directory) / f"{doc_id}.json", doc_id, config, now)
-        title = BeautifulSoup(raw.decode("utf-8-sig"), "html.parser").find(
-            id="xccb-document-title"
-        )
-        return title.get_text(" ", strip=True) if title else ""
+        return _parse_html(raw)[1]
     except (OSError, ValueError, KeyError, TypeError):
         return ""
 
@@ -85,10 +87,9 @@ def load_evidence(directory, doc_id, config, now, details=None):
         return [], False, "No Actions evidence available", ""
     try:
         value, raw = _read_evidence(path, doc_id, config, now)
-        soup = BeautifulSoup(raw.decode("utf-8-sig"), "html.parser")
+        soup, document_title = _parse_html(raw)
         if details is not None:
-            title = soup.find(id="xccb-document-title")
-            details["document_title"] = title.get_text(" ", strip=True) if title else ""
+            details["document_title"] = document_title
         actions, errors = parse_actions(
             soup,
             doc_id,

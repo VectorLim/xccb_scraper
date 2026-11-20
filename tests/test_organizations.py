@@ -331,43 +331,6 @@ def test_worker_uses_selected_python_without_bundling_datasyncx(tmp_path, monkey
     assert "ALL.EMPLOYEE_HRDS" in command[2]
 
 
-def test_frozen_lookup_uses_bundled_executable_not_saved_python(tmp_path, monkeypatch):
-    from pathlib import Path
-    monkeypatch.setattr("xccb_report.organizations.sys.frozen", True, raising=False)
-    calls = []
-    def run(command, **kwargs):
-        calls.append((command, kwargs))
-        assert json.loads(Path(command[2]).read_text(encoding="utf-8")) == ["Doe, Jane", "123"]
-        Path(command[3]).write_text(json.dumps([candidate()]), encoding="utf-8")
-        return SimpleNamespace(returncode=0)
-    monkeypatch.setattr("xccb_report.organizations.subprocess.run", run)
-    rows = query_directory("Doe, Jane", "123", python="obsolete-external-python.exe")
-    assert rows[0]["organization_code"] == "04643"
-    assert calls[0][0][0] != "obsolete-external-python.exe"
-    assert calls[0][0][1] == "--organization-worker"
-    assert calls[0][1]["timeout"] == 45
-    assert not Path(calls[0][0][2]).exists()
-
-
-def test_frozen_batch_uses_one_worker(tmp_path, monkeypatch):
-    from pathlib import Path
-    monkeypatch.setattr("xccb_report.organizations.sys.frozen", True, raising=False)
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command)
-        assert json.loads(Path(command[2]).read_text(encoding="utf-8")) == {
-            "names": ["Doe, Jane", "Other"]
-        }
-        Path(command[3]).write_text(json.dumps({"doe, jane": [candidate()], "other": []}), encoding="utf-8")
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr("xccb_report.organizations.subprocess.run", run)
-    assert set(query_directory_batch(["Doe, Jane", "Other"])) == {"doe, jane", "other"}
-    assert len(calls) == 1
-    assert query_directory_batch([]) == {} and len(calls) == 1
-
-
 @pytest.mark.parametrize(
     "content",
     ["", "wrong\theader\n", 'display_name\tlookup_name\n"unterminated', "\xff\xfe"],
@@ -378,3 +341,52 @@ def test_malformed_cache_is_never_rewritten(tmp_path, content):
     with pytest.raises(ValueError, match="Malformed"):
         OrganizationCache(path)
     assert path.read_text(encoding="utf-8") == content
+
+
+def test_auto_discovers_fallback_datasyncx_runtime_when_current_python_lacks_module(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    import xccb_report.organizations as orgs
+
+    monkeypatch.setattr(orgs, "_discovered_runtime", None)
+    monkeypatch.delenv("XCCB_ORGANIZATION_PYTHON", raising=False)
+    bad_py = Path("python315-no-dsx.exe")
+    broken_py = tmp_path / ".venv-build" / "Scripts" / "python.exe"
+    fake_datasyncx_py = tmp_path / ".datasyncx-venv" / "Scripts" / "python.exe"
+    monkeypatch.setattr(
+        orgs,
+        "_auto_directory_candidates",
+        lambda: [
+            ("python", bad_py),
+            ("python", broken_py),
+            ("python", fake_datasyncx_py),
+        ],
+    )
+    attempts = []
+
+    def fake_run(command, **kwargs):
+        attempts.append(command[0])
+        if command[0] == "python315-no-dsx.exe":
+            return SimpleNamespace(
+                returncode=2,
+                stdout=json.dumps(
+                    {
+                        "error": "DataSyncX HR lookup failed: ModuleNotFoundError (datasyncx); check DataSyncX Python"
+                    }
+                ),
+            )
+        if command[0] == str(broken_py):
+            raise OSError("Access denied to base interpreter")
+        assert command[1] == "-c"
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"doe, jane": [candidate() | {"name": "Doe, Jane"}]}),
+        )
+
+    monkeypatch.setattr("xccb_report.organizations.subprocess.run", fake_run)
+    rows = query_directory_batch(["Doe, Jane"])
+    assert rows["doe, jane"][0]["organization"] == "KuAT AE CAM"
+    assert attempts == ["python315-no-dsx.exe", str(broken_py), str(fake_datasyncx_py)]
+    assert orgs._discovered_runtime == ("python", fake_datasyncx_py)
+

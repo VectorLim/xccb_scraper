@@ -364,22 +364,22 @@ def load_settings(path=None):
         raise ValueError(f"Malformed organization settings {path}: {exc}") from None
 
 
+def update_settings(updates, path=None):
+    path = Path(path) if path is not None else user_directory() / "settings.json"
+    with locked(path):
+        settings = load_settings(path)
+        settings.update(updates)
+        atomic_write(path, lambda stream: json.dump(settings, stream, indent=2))
+
+
 def save_settings(codes, path=None):
     if any(not isinstance(code, str) or not code.strip() for code in codes):
         raise ValueError("Organization codes must be nonblank strings")
-    path = Path(path) if path is not None else user_directory() / "settings.json"
-    with locked(path):
-        settings = load_settings(path)
-        settings["organization_codes"] = sorted(set(codes))
-        atomic_write(path, lambda stream: json.dump(settings, stream, indent=2))
+    update_settings({"organization_codes": sorted(set(codes))}, path)
 
 
 def save_python(python, path=None):
-    path = Path(path) if path is not None else user_directory() / "settings.json"
-    with locked(path):
-        settings = load_settings(path)
-        settings["organization_python"] = str(python)
-        atomic_write(path, lambda stream: json.dump(settings, stream, indent=2))
+    update_settings({"organization_python": str(python)}, path)
 
 
 class DirectoryUnavailable(ValueError):
@@ -431,41 +431,12 @@ def directory_query(python=None, on_unavailable=None, cancel=None):
     return query
 
 
-def _run_directory(payload, python):
-    if getattr(sys, "frozen", False):
-        from tempfile import TemporaryDirectory
+_discovered_runtime = None
 
-        with TemporaryDirectory(prefix="xccb_org_") as directory:
-            request = Path(directory) / "request.json"
-            response = Path(directory) / "response.json"
-            request.write_text(json.dumps(payload), encoding="utf-8")
-            completed = subprocess.run(
-                [sys.executable, "--organization-worker", str(request), str(response)],
-                capture_output=True,
-                timeout=45,
-                cwd=directory,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            if not response.exists():
-                raise DirectoryUnavailable(
-                    "Bundled DataSyncX worker failed to start; check the application build"
-                )
-            result = json.loads(response.read_text(encoding="utf-8"))
-            if completed.returncode:
-                raise DirectoryUnavailable(
-                    result.get("error", "Bundled DataSyncX lookup failed")
-                )
-            return result
-    executable = python or sys.executable
-    if not executable:
-        raise DirectoryUnavailable(
-            "Select a Python installation with DataSyncX in Organizations"
-        )
-    script = (
-        Path(__file__).with_name("organization_worker.py").read_text(encoding="utf-8")
-    )
+
+def _run_python_worker(executable, script, payload):
     completed = subprocess.run(
-        [executable, "-c", script],
+        [str(executable), "-c", script],
         input=json.dumps(payload),
         text=True,
         encoding="utf-8",
@@ -481,3 +452,73 @@ def _run_directory(payload, python):
             error = "DataSyncX directory query unavailable; check Python, Oracle client/TNS and network access"
         raise DirectoryUnavailable(error)
     return json.loads(completed.stdout)
+
+
+def _auto_directory_candidates():
+    root = Path(__file__).resolve().parent.parent
+    candidates = []
+    if _discovered_runtime is not None:
+        candidates.append(_discovered_runtime)
+    if sys.executable:
+        candidates.append(("python", Path(sys.executable)))
+    if os.name == "nt":
+        for venv_name in (".venv-build", ".datasyncx-venv"):
+            candidate = root / venv_name / "Scripts" / "python.exe"
+            if candidate.exists():
+                candidates.append(("python", candidate))
+    deduped, seen = [], set()
+    for kind, path in candidates:
+        key = (kind, str(path).casefold())
+        if key not in seen:
+            seen.add(key)
+            deduped.append((kind, path))
+    return deduped
+
+
+def _is_missing_runtime_error(message):
+    return any(
+        token in message
+        for token in (
+            "ModuleNotFoundError",
+            "ImportError",
+            "DataSyncX directory query unavailable",
+        )
+    )
+
+
+def _run_directory(payload, python):
+    global _discovered_runtime
+    script = (
+        Path(__file__).with_name("organization_worker.py").read_text(encoding="utf-8")
+    )
+    explicit = python or os.getenv("XCCB_ORGANIZATION_PYTHON", "").strip() or None
+    if explicit is not None:
+        return _run_python_worker(explicit, script, payload)
+
+    candidates = _auto_directory_candidates()
+    if not candidates:
+        raise DirectoryUnavailable(
+            "Select a Python installation with DataSyncX in Organizations"
+        )
+    last_error = None
+    for index, (kind, executable) in enumerate(candidates):
+        try:
+            result = _run_python_worker(executable, script, payload)
+            if index > 0:
+                _discovered_runtime = (kind, executable)
+            return result
+        except subprocess.TimeoutExpired:
+            raise
+        except DirectoryUnavailable as exc:
+            last_error = exc
+            if not _is_missing_runtime_error(str(exc)):
+                raise
+        except OSError as exc:
+            last_error = exc
+            if len(candidates) == 1:
+                raise
+    if isinstance(last_error, Exception):
+        raise last_error
+    raise DirectoryUnavailable(
+        "Select a Python installation with DataSyncX in Organizations"
+    )

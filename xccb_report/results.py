@@ -82,30 +82,49 @@ def document_row(
     )
 
 
-def read_results(path):
-    """Return summary status, manager groups and per-submission rows from a generated report."""
-    book = load_workbook(path)
+def read_report(path, *, read_only=False):
+    """Return (status, groups, documents, summary_rows) from a generated report."""
+    book = (
+        load_workbook(path, read_only=True, data_only=False)
+        if read_only
+        else load_workbook(path)
+    )
     try:
-        status = book["Summary"]["B2"].value
-        groups = list(book["By Author Manager"].iter_rows(min_row=2, values_only=True))
+        summary_rows = list(book["Summary"].iter_rows(min_row=2, values_only=True))
+        status = summary_rows[0][1] if summary_rows else None
+        groups = list(
+            book["By Author Manager"].iter_rows(min_row=2, values_only=True)
+        )
         # Audit and result rows are written in the same order, so qualified audit rows align 1:1.
         audit = [
             row
             for row in book["Audit"].iter_rows(min_row=2, values_only=True)
-            if row[3] == "Qualified"
+            if len(row) > 7 and row[3] == "Qualified"
         ]
-        sheet = book["Flawless submissions"]
-        index = {cell.value: position for position, cell in enumerate(sheet[1])}
+        rows_iter = book["Flawless submissions"].iter_rows(values_only=read_only)
+        header = next(rows_iter, ())
+        index = {
+            (cell if read_only else cell.value): position
+            for position, cell in enumerate(header)
+        }
         activity_column = activity_header(index)
         documents = []
-        for cells, checked in zip(sheet.iter_rows(min_row=2), audit):
-            get = lambda name: cells[index[name]].value if name in index else None
-            link = cells[index["Document WS URL"]]
-            url = (
-                link.hyperlink.target
-                if link.hyperlink and link.hyperlink.target
-                else (checked[2] or "")
+        for cells, checked in zip(rows_iter, audit):
+            values = cells if read_only else tuple(cell.value for cell in cells)
+            get = (
+                lambda name: values[index[name]]
+                if name in index and index[name] < len(values)
+                else None
             )
+            if read_only:
+                url = checked[2] or ""
+            else:
+                link = cells[index["Document WS URL"]]
+                url = (
+                    link.hyperlink.target
+                    if link.hyperlink and link.hyperlink.target
+                    else (checked[2] or "")
+                )
             documents.append(
                 document_row(
                     checked[5],
@@ -122,6 +141,12 @@ def read_results(path):
                     get("Reviewer(s)"),
                 )
             )
-        return status, groups, documents
+        return status, groups, documents, summary_rows
     finally:
         book.close()
+
+
+def read_results(path):
+    """Return summary status, manager groups and per-submission rows from a generated report."""
+    status, groups, documents, _ = read_report(path)
+    return status, groups, documents

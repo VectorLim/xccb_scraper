@@ -74,6 +74,7 @@ class ReportWriter:
 
     def __init__(self, sheet, epoch):
         self.source = sheet
+        self._style_cache = {}
         self.book = Workbook()
         self.book.epoch = epoch
         self.results = self.book.active
@@ -82,14 +83,21 @@ class ReportWriter:
         self.audit = self.book.create_sheet("Audit")
         self.managers = self.book.create_sheet("By Author Manager")
         self.managers.append(MANAGER_HEADERS)
+        document_column = next(
+            (cell.column for cell in sheet[3] if cell.value == "Document"),
+            None,
+        )
         title_column = next(
             (cell.column for cell in sheet[3] if cell.value == "CCB Title"),
             None,
         )
+        replaced_columns = {
+            col for col in (document_column, title_column) if col is not None
+        }
         self.columns = [
             (cell.column, cell.value)
             for cell in sheet[3]
-            if cell.column != title_column
+            if cell.column not in replaced_columns
         ]
         phase = next(
             (index for index, (_, name) in enumerate(self.columns) if name == "Phase"),
@@ -102,11 +110,13 @@ class ReportWriter:
                 len(self.columns) - 1,
             ),
         )
-        self.columns.insert(phase + 1, (title_column, "Document"))
+        self.columns.insert(
+            phase + 1, (document_column or title_column, "Document")
+        )
         for column, (source_column, name) in enumerate(self.columns, 1):
             cell = sheet.cell(3, source_column) if source_column else sheet.cell(3, 1)
             target = self.results.cell(1, column, name)
-            copy_style(cell, target)
+            self._copy_cell_style(cell, target)
             target.alignment = Alignment(wrap_text=True, vertical="top")
         result_column = len(self.columns) + 1
         self.results.cell(1, result_column, "Flawless submission")
@@ -117,20 +127,31 @@ class ReportWriter:
         self.results.freeze_panes = "A2"
         self.audit.append(AUDIT_HEADERS)
 
+    def _copy_cell_style(self, source, target):
+        key = tuple(source._style) if source._style is not None else None
+        cached = self._style_cache.get(key)
+        if cached is None:
+            copy_style(source, target)
+            self._style_cache[key] = (
+                copy(target._style) if target._style is not None else None
+            )
+        elif cached is not None:
+            target._style = copy(cached)
+
     def add_submission(self, target_row, cells, value, document_title=""):
         for column, (source_column, name) in enumerate(self.columns, 1):
             if name == "Document":
                 target = self.results.cell(target_row, column, document_title or None)
                 target.data_type = "s"
                 if source_column is not None:
-                    copy_style(cells[source_column - 1], target)
+                    self._copy_cell_style(cells[source_column - 1], target)
                 continue
             if source_column is None:
                 continue
             cell = cells[source_column - 1]
             target = self.results.cell(target_row, column, cell.value)
             target.data_type = cell.data_type
-            copy_style(cell, target)
+            self._copy_cell_style(cell, target)
             if cell.hyperlink:
                 target.hyperlink = copy(cell.hyperlink)
                 target.hyperlink.ref = target.coordinate
@@ -164,16 +185,26 @@ class ReportWriter:
 
     def finish(self, manager_index, organizations):
         """Apply tab styling and insert the Organization column after Author Manager."""
+        header_fill = PatternFill("solid", fgColor="17365D")
+        header_font = Font(color="FFFFFF", bold=True)
+        wrap_top = Alignment(wrap_text=True, vertical="top")
+        wrap_cache = {}
         for tab in (self.audit, self.summary, self.managers):
             tab.freeze_panes = "A2"
             tab.auto_filter.ref = tab.dimensions
             tab.row_dimensions[1].height = 32
             for c in tab[1]:
-                c.fill = PatternFill("solid", fgColor="17365D")
-                c.font = Font(color="FFFFFF", bold=True)
+                c.fill = header_fill
+                c.font = header_font
             for row_cells in tab:
                 for c in row_cells:
-                    c.alignment = Alignment(wrap_text=True, vertical="top")
+                    key = tuple(c._style) if c._style is not None else None
+                    styled = wrap_cache.get(key)
+                    if styled is None:
+                        c.alignment = wrap_top
+                        wrap_cache[key] = copy(c._style)
+                    else:
+                        c._style = copy(styled)
         for column in range(1, 19):
             self.audit.column_dimensions[get_column_letter(column)].width = {
                 1: 12,

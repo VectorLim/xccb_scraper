@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,66 +7,314 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='report.css') }}">
   <script src="{{ url_for('static', filename='report.js') }}" defer></script>
 </head>
-<body>
-  <main>
-    <header class="heading">
-      <h1>xCCB Flawless Submission Report</h1>
-      <p id="availability" role="status">Checking worker availability…</p>
-    </header>
-    <form id="report-form" class="panel">
-      <div>
-        <label for="workbook">Forum Reviewers workbook</label>
-        <input id="workbook" name="workbook" type="file" accept=".xlsx" required>
-      </div>
-      <div>
-        <label for="names">Listed names, one per line</label>
-        <textarea id="names" name="names" rows="4">{{ defaults | join('\n') }}</textarea>
-      </div>
-      <button id="process" type="submit" disabled>Process workbook</button>
-      <p id="job-status" role="status"></p>
-    </form>
-    <section id="results" hidden>
-      <header class="heading">
+<body data-max-upload-mib="{{ max_upload_mib | default(25) }}">
+  <svg hidden aria-hidden="true">
+    <symbol id="i-file" viewBox="0 0 24 24">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+      <polyline points="14 2 14 8 20 8"></polyline>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="11" cy="11" r="8"></circle>
+      <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+    </symbol>
+  </svg>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24" width="22" height="22">
+            <path d="M9 11l3 3L22 4"></path>
+            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+          </svg>
+        </div>
         <div>
-          <h2>Report results</h2>
-          <p id="quality"></p>
+          <h1>xCCB Flawless Submission Report</h1>
+          <p class="subtitle">Admin forum · Listed or blank reviewers · Excludes WLA &amp; LSI modification · Live xCCB Actions check</p>
         </div>
-        <a id="excel" class="button">Download Excel</a>
-      </header>
-      <details class="panel" open>
-        <summary>Submissions</summary>
-        <div class="filters">
-          <div><label for="search">Search submissions</label><input type="search" id="search"></div>
-          <div>
-            <label for="date-mode">Submitted by</label>
-            <select id="date-mode">
-              <option value="month">Month</option>
-              <option value="day">Day</option>
-            </select>
+      </div>
+      <div class="topbar-actions">
+        <div id="status-pill" class="status-pill" data-state="checking">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="availability" role="status">Checking worker availability…</span>
+        </div>
+        <button id="theme-toggle" type="button" class="icon-button" aria-label="Toggle color theme" title="Toggle light/dark theme">
+          <svg class="icon icon-sun" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="1" x2="12" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="23"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="1" y1="12" x2="3" y2="12"></line>
+            <line x1="21" y1="12" x2="23" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+          <svg class="icon icon-moon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <details id="workspace-panel" class="panel workspace-panel" open>
+        <summary class="workspace-summary">
+          <span class="workspace-title">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <use href="#i-file"></use>
+            </svg>
+            Workbook &amp; Reviewer Configuration
+          </span>
+          <span id="config-summary" class="config-summary-pill">Select workbook</span>
+        </summary>
+
+        <form id="report-form" class="config-form" novalidate>
+          <div class="config-grid">
+            <div class="field-group">
+              <div class="field-header">
+                <label for="workbook">Forum Reviewers workbook</label>
+                <span class="field-hint">Unencrypted .xlsx · max {{ max_upload_mib | default(25) }} MiB</span>
+              </div>
+              <div id="dropzone" class="dropzone">
+                <input id="workbook" name="workbook" type="file" accept=".xlsx" required class="file-input">
+                <div class="dropzone-body">
+                  <div class="dropzone-icon" aria-hidden="true">
+                    <svg class="icon" viewBox="0 0 24 24" width="26" height="26">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="17 8 12 3 7 8"></polyline>
+                      <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                  </div>
+                  <div class="dropzone-text">
+                    <span id="dropzone-label" class="dropzone-primary">Drop .xlsx workbook here or <span class="dropzone-browse">browse</span></span>
+                    <span id="file-meta" class="dropzone-secondary">Required columns on row 3: Author Manager, Reviewing Forum, Document WS URL</span>
+                  </div>
+                </div>
+              </div>
+              <div id="file-actions" class="inline-actions" hidden>
+                <button id="clear-file" type="button" class="text-button">Remove selected file</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <div class="field-header">
+                <div class="field-title-row">
+                  <label for="names">Listed names</label>
+                  <span id="names-count" class="badge badge-neutral">0 names</span>
+                </div>
+                <div class="inline-actions">
+                  <button id="reset-names" type="button" class="text-button">Reset defaults</button>
+                  <button id="clear-names" type="button" class="text-button">Clear</button>
+                </div>
+              </div>
+              <textarea id="names" name="names" rows="5" spellcheck="false" placeholder="One name per line, e.g. Surname, Given">{{ defaults | join('\n') }}</textarea>
+              <p class="field-footnote">Drives both the <strong>Reviewer(s)</strong> eligibility check and the <strong>Assigned By</strong> action classification.</p>
+            </div>
           </div>
-          <div><label for="date">Submitted date</label><select id="date"></select></div>
-          <div>
-            <label for="result-filter">Flawless</label>
-            <select id="result-filter">
-              <option value="all">All results</option>
-              <option value="Yes">Yes</option>
-              <option value="No">No</option>
-              <option value="">Unresolved</option>
-            </select>
+
+          <div class="action-bar">
+            <div class="action-buttons">
+              <button id="process" type="submit" class="button button-primary" disabled>
+                <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                </svg>
+                <span>Process workbook</span>
+              </button>
+              <button id="cancel-job" type="button" class="button button-danger-outline" hidden>Cancel run</button>
+            </div>
+
+            <div id="progress-panel" class="progress-panel" hidden>
+              <div class="progress-meta">
+                <p id="job-status" role="status" aria-live="polite"></p>
+                <span id="job-elapsed" class="progress-timer"></span>
+              </div>
+              <progress id="job-progress" class="progress-bar"></progress>
+            </div>
+            <p id="job-error" class="job-message" role="alert" hidden></p>
+          </div>
+        </form>
+      </details>
+
+      <section id="kpi-section" class="kpi-grid" aria-label="Submission metrics" hidden>
+        <button type="button" class="kpi-card kpi-interactive" data-kpi-filter="all" aria-pressed="true">
+          <span class="kpi-label">Qualified</span>
+          <span id="kpi-qualified" class="kpi-value">0</span>
+          <span class="kpi-sub">Eligible submissions</span>
+        </button>
+        <button type="button" class="kpi-card kpi-interactive kpi-yes" data-kpi-filter="Yes" aria-pressed="false">
+          <span class="kpi-label">Flawless (Yes)</span>
+          <span id="kpi-yes" class="kpi-value">0</span>
+          <span id="kpi-rate" class="kpi-sub">— pass rate</span>
+        </button>
+        <button type="button" class="kpi-card kpi-interactive kpi-no" data-kpi-filter="No" aria-pressed="false">
+          <span class="kpi-label">Actioned (No)</span>
+          <span id="kpi-no" class="kpi-value">0</span>
+          <span class="kpi-sub">Matched Assigned By</span>
+        </button>
+        <button type="button" class="kpi-card kpi-interactive kpi-warn" data-kpi-filter="" aria-pressed="false">
+          <span class="kpi-label">Unresolved</span>
+          <span id="kpi-unresolved" class="kpi-value">0</span>
+          <span class="kpi-sub">Needs verification</span>
+        </button>
+        <div class="kpi-card">
+          <span class="kpi-label">Excluded</span>
+          <span id="kpi-excluded" class="kpi-value">0</span>
+          <span class="kpi-sub">Filtered by rules</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Duplicates</span>
+          <span id="kpi-duplicates" class="kpi-value">0</span>
+          <span class="kpi-sub">Skipped by DocumentID</span>
+        </div>
+      </section>
+
+      <section id="results" class="results-section" hidden>
+        <header class="results-banner panel">
+          <div class="results-status">
+            <div class="results-title-row">
+              <h2>Report results</h2>
+              <span id="quality-badge" class="badge">Complete</span>
+            </div>
+            <p id="quality" class="quality-text"></p>
+            <p id="report-meta" class="report-meta"></p>
+          </div>
+          <div class="results-actions">
+            <button id="export-csv" type="button" class="button button-secondary">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <use href="#i-file"></use>
+                <line x1="8" y1="13" x2="16" y2="13"></line>
+                <line x1="8" y1="17" x2="16" y2="17"></line>
+              </svg>
+              <span>Export CSV</span>
+            </button>
+            <a id="excel" class="button button-primary">
+              <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span>Download Excel</span>
+            </a>
+          </div>
+        </header>
+
+        <div class="panel tabs-panel">
+          <div class="tabs-bar" role="tablist" aria-label="Report views">
+            <button id="tab-submissions" type="button" class="tab-button" role="tab" aria-selected="true" aria-controls="panel-submissions" data-tab="submissions">
+              <span>Submissions</span>
+              <span id="tab-submissions-count" class="tab-count">0</span>
+            </button>
+            <button id="tab-managers" type="button" class="tab-button" role="tab" aria-selected="false" aria-controls="panel-managers" data-tab="managers" tabindex="-1">
+              <span>By Author Manager</span>
+              <span id="tab-managers-count" class="tab-count">0</span>
+            </button>
+            <button id="tab-summary" type="button" class="tab-button" role="tab" aria-selected="false" aria-controls="panel-summary" data-tab="summary" tabindex="-1">
+              <span>Report Summary</span>
+            </button>
+          </div>
+
+          <div id="panel-submissions" class="tab-panel" role="tabpanel" aria-labelledby="tab-submissions">
+            <div class="filters-grid">
+              <div class="filter-field filter-search">
+                <label for="search">Search submissions</label>
+                <div class="search-wrap">
+                  <svg class="icon search-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                    <use href="#i-search"></use>
+                  </svg>
+                  <input type="search" id="search" placeholder="Search ID, title, manager, reviewer, notes… (press /)">
+                </div>
+              </div>
+              <div class="filter-field">
+                <label for="result-filter">Flawless</label>
+                <select id="result-filter">
+                  <option value="all">All results</option>
+                  <option value="Yes">Yes (Flawless)</option>
+                  <option value="No">No (Actioned)</option>
+                  <option value="">Unresolved</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="org-filter">Organization</label>
+                <select id="org-filter">
+                  <option value="">All organizations</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="phase-filter">Phase</label>
+                <select id="phase-filter">
+                  <option value="">All phases</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="date-mode">Submitted by</label>
+                <select id="date-mode">
+                  <option value="month">Month</option>
+                  <option value="day">Day</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="date">Submitted date</label>
+                <select id="date">
+                  <option value="">All dates</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="table-toolbar">
+              <div class="toolbar-left">
+                <p id="visible-count" class="visible-count" role="status"></p>
+                <button id="manager-chip" type="button" class="filter-chip" hidden></button>
+                <button id="clear-filters" type="button" class="text-button" hidden>Clear filters</button>
+              </div>
+              <div class="toolbar-right">
+                <button id="reset-widths" type="button" class="button button-ghost button-sm" title="Reset column widths to compact defaults" hidden>Reset widths</button>
+                <button id="density-toggle" type="button" class="button button-ghost button-sm" title="Switch table row density">Compact view</button>
+                <label for="page-size" class="sr-only">Rows per page</label>
+                <select id="page-size" class="select-sm">
+                  <option value="100">100 / page</option>
+                  <option value="250">250 / page</option>
+                  <option value="0">All rows</option>
+                </select>
+                <div id="pagination" class="pagination" hidden>
+                  <button id="prev-page" type="button" class="button button-ghost button-sm" aria-label="Previous page">Prev</button>
+                  <span id="page-info" class="page-info">1 / 1</span>
+                  <button id="next-page" type="button" class="button button-ghost button-sm" aria-label="Next page">Next</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Submissions">
+              <table id="documents" class="data-table"></table>
+            </div>
+            <div id="empty-documents" class="empty-state" hidden>
+              <p>No submissions match the current filters.</p>
+              <button id="empty-reset" type="button" class="button button-secondary button-sm">Reset filters</button>
+            </div>
+          </div>
+
+          <div id="panel-managers" class="tab-panel" role="tabpanel" aria-labelledby="tab-managers" hidden>
+            <div class="managers-toolbar">
+              <div class="search-wrap manager-search-wrap">
+                <svg class="icon search-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <use href="#i-search"></use>
+                </svg>
+                <input type="search" id="manager-search" placeholder="Filter by manager or organization…">
+              </div>
+              <p class="field-footnote">Click any manager row to inspect their submissions.</p>
+            </div>
+            <div class="table-wrap" tabindex="0" role="region" aria-label="By Author Manager">
+              <table id="managers" class="data-table"></table>
+            </div>
+          </div>
+
+          <div id="panel-summary" class="tab-panel" role="tabpanel" aria-labelledby="tab-summary" hidden>
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Report Summary">
+              <table id="summary-table" class="data-table summary-table"></table>
+            </div>
           </div>
         </div>
-        <p id="visible-count" role="status"></p>
-        <div class="scroll" tabindex="0" role="region" aria-label="Submissions">
-          <table id="documents"></table>
-        </div>
-      </details>
-      <details class="panel" open>
-        <summary>By Author Manager</summary>
-        <div class="scroll" tabindex="0" role="region" aria-label="By Author Manager">
-          <table id="managers"></table>
-        </div>
-      </details>
-    </section>
-  </main>
+      </section>
+    </main>
+  </div>
 </body>
 </html>

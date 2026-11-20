@@ -15,13 +15,52 @@ from urllib.parse import urlsplit
 import requests
 from openpyxl import DEFUSEDXML
 
+from .config import load_config, load_preferences
 from .evidence import write_json
-from .organizations import OrganizationCache
+from .organizations import OrganizationCache, user_directory
 from .pipeline import report
 from .site import WindowsReader
 
-POLL_SECONDS = 5
+POLL_SECONDS = 0.5
+CLAIM_WAIT_SECONDS = 20
+HEARTBEAT_SECONDS = 15.0
+RETRY_SECONDS = 3.0
 logger = logging.getLogger(__name__)
+
+
+class _JobCancelled(Exception):
+    """Raised when the web service indicates the running job was cancelled."""
+
+
+def _safe_write_progress(path, payload):
+    try:
+        write_json(path, payload)
+        return True
+    except PermissionError:
+        # Windows can deny replacement while the parent process reads the prior count.
+        return False
+
+
+def _default_reviewer_names():
+    try:
+        if Path("config.json").is_file():
+            return list(load_config("config.json")["reviewer_names"])
+        return list(
+            load_preferences(Path("reviewer_names.txt")).get("reviewer_names") or []
+        )
+    except (OSError, ValueError):
+        return []
+
+
+def _seed_organization_cache(target):
+    source = user_directory() / "author_manager_organizations_exact.txt"
+    try:
+        if source.is_file():
+            OrganizationCache(source)
+            shutil.copyfile(source, target)
+    except (OSError, ValueError):
+        pass
+    return OrganizationCache(target)
 
 
 def generate(directory):
@@ -33,23 +72,49 @@ def generate(directory):
         "reuse_evidence": False,
     }
     progress_file = directory / "progress.json"
+    total_qualified = 0
     last_update = 0.0
+    wrote_document = False
+
+    def write_progress(stage, counts=None):
+        processed = int(counts.get("Qualified", 0)) if counts else 0
+        return _safe_write_progress(
+            progress_file,
+            {
+                "processed": processed,
+                "total": max(total_qualified, processed),
+                "stage": stage,
+                "counts": {key: int(val) for key, val in counts.items()}
+                if counts
+                else {},
+            },
+        )
+
+    def org_progress(message):
+        if isinstance(message, str) and message.startswith(
+            "Organization lookup warning:"
+        ):
+            logger.warning("%s", message)
+        write_progress("organizations")
+
+    def stage_ready(qualified_total, _unique_documents):
+        nonlocal total_qualified
+        total_qualified = int(qualified_total)
+        write_progress("checking")
 
     def progress(counts, _group, document):
-        nonlocal last_update
-        if document is not None and monotonic() - last_update >= 1:
-            try:
-                write_json(progress_file, {"processed": counts["Qualified"]})
-            except PermissionError:
-                # Windows can deny replacement while the controller is reading the prior count.
-                return
-            last_update = monotonic()
+        nonlocal last_update, wrote_document
+        now = monotonic()
+        if document is not None and (not wrote_document or now - last_update >= 0.4):
+            if write_progress("checking", counts):
+                wrote_document = True
+                last_update = now
 
     reader = WindowsReader(
         interval=config["request_interval_seconds"],
         transport=config["http_transport"],
     )
-    report(
+    counts = report(
         directory / "source.xlsx",
         directory / "report.xlsx",
         config,
@@ -57,19 +122,29 @@ def generate(directory):
         reader=reader,
         all_dates=True,
         on_progress=progress,
-        organization_cache=OrganizationCache(directory / "organizations.txt"),
+        on_stage=stage_ready,
+        on_organization_progress=org_progress,
+        organization_cache=_seed_organization_cache(directory / "organizations.txt"),
         include_local_paths=False,
     )
+    if not write_progress("complete", counts):
+        sleep(0.05)
+        write_progress("complete", counts)
 
 
-def call(client, base, method, route, **kwargs):
+def call(
+    client, base, method, route, *, timeout=(5, 20), cancel_on_404=False, **kwargs
+):
     response = client.request(
         method,
         base + route,
         allow_redirects=False,
-        timeout=(5, 20),
+        timeout=timeout,
         **kwargs,
     )
+    if cancel_on_404 and response.status_code == 404:
+        response.close()
+        raise _JobCancelled
     if not 200 <= response.status_code < 300:
         response.close()
         raise requests.HTTPError("Worker request rejected", response=response)
@@ -82,11 +157,17 @@ def run_job(client, base, job):
     with TemporaryDirectory(prefix="xccb-worker-") as scratch:
         directory = Path(scratch)
         with (
-            call(client, base, "GET", route + "/source", stream=True) as response,
+            call(
+                client, base, "GET", route + "/source", cancel_on_404=True, stream=True
+            ) as response,
             (directory / "source.xlsx").open("wb") as source,
         ):
             shutil.copyfileobj(response.raw, source)
         write_json(directory / "job.json", job)
+        progress_path = directory / "progress.json"
+        last_mtime = None
+        last_payload = {"processed": 0}
+        last_sent = 0.0
         with subprocess.Popen(
             [
                 sys.executable,
@@ -104,18 +185,31 @@ def run_job(client, base, job):
                     try:
                         process.wait(timeout=min(POLL_SECONDS, remaining))
                     except subprocess.TimeoutExpired:
-                        progress = directory / "progress.json"
-                        value = (
-                            json.loads(progress.read_text(encoding="utf-8"))
-                            if progress.exists()
-                            else {"processed": 0}
-                        )
+                        changed = False
                         try:
-                            call(
-                                client, base, "POST", route + "/progress", json=value
-                            ).close()
-                        except (requests.ConnectionError, requests.Timeout):
-                            continue
+                            stat = progress_path.stat()
+                            if stat.st_mtime_ns != last_mtime:
+                                last_payload = json.loads(
+                                    progress_path.read_text(encoding="utf-8")
+                                )
+                                last_mtime = stat.st_mtime_ns
+                                changed = True
+                        except (OSError, ValueError):
+                            pass
+                        now = monotonic()
+                        if changed or now - last_sent >= HEARTBEAT_SECONDS:
+                            try:
+                                call(
+                                    client,
+                                    base,
+                                    "POST",
+                                    route + "/progress",
+                                    cancel_on_404=True,
+                                    json=last_payload,
+                                ).close()
+                                last_sent = now
+                            except (requests.ConnectionError, requests.Timeout):
+                                continue
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -124,7 +218,13 @@ def run_job(client, base, job):
                 raise ValueError("Report generation failed")
         with (directory / "report.xlsx").open("rb") as result:
             call(
-                client, base, "POST", route + "/result", files={"report": result}
+                client,
+                base,
+                "POST",
+                route + "/result",
+                timeout=(5, 60),
+                cancel_on_404=True,
+                files={"report": result},
             ).close()
 
 
@@ -133,28 +233,40 @@ def serve(base, token):
         client.headers["Authorization"] = "Bearer " + token
         while True:
             try:
-                with call(client, base, "POST", "/worker/claim") as response:
+                with call(
+                    client,
+                    base,
+                    "POST",
+                    f"/worker/claim?wait={CLAIM_WAIT_SECONDS}",
+                    timeout=(5, CLAIM_WAIT_SECONDS + 10),
+                    json={"default_names": _default_reviewer_names()},
+                ) as response:
                     job = response.json() if response.status_code == 200 else None
             except requests.RequestException as exc:
                 logger.warning(
                     "Worker could not poll for a report (%s)", type(exc).__name__
                 )
+                sleep(RETRY_SECONDS)
             else:
                 if job is not None:
                     try:
                         run_job(client, base, job)
+                    except _JobCancelled:
+                        logger.info("Report job cancelled by user")
                     except (OSError, ValueError, requests.RequestException) as exc:
                         logger.warning("Report job failed (%s)", type(exc).__name__)
                         try:
                             call(
-                                client, base, "POST", f"/worker/jobs/{job['id']}/failed"
+                                client,
+                                base,
+                                "POST",
+                                f"/worker/jobs/{job['id']}/failed",
                             ).close()
                         except requests.RequestException:
                             logger.warning(
                                 "Could not return job failure to the web service"
                             )
                     continue
-            sleep(POLL_SECONDS)
 
 
 def main():

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .reviewers import load_names
 from .filtering import month_bounds, normalized
-from .organizations import atomic_write, load_settings, locked, user_directory
+from .organizations import load_settings, update_settings
 
 DEFAULTS = {
     "timezone": "Asia/Kuala_Lumpur",
@@ -38,19 +38,6 @@ def load_preferences(legacy_names=None):
         or any(not isinstance(name, str) or not normalized(name) for name in names)
     ):
         raise ValueError("reviewer_names must be a list of nonblank names")
-    filters = settings.get("column_filters", {})
-    if not isinstance(filters, dict):
-        raise ValueError("column_filters must be an object")
-    for column, selection in filters.items():
-        if (
-            not isinstance(column, str)
-            or not isinstance(selection, dict)
-            or selection.get("mode", "value") not in {"value", "month", "day"}
-            or not isinstance(selection.get("values"), list)
-            or any(not isinstance(value, str) for value in selection["values"])
-            or not isinstance(selection.get("all", False), bool)
-        ):
-            raise ValueError("Column filters require a mode and a list of text values")
     if names is None and legacy_names is not None and Path(legacy_names).exists():
         settings["reviewer_names"] = load_names(legacy_names)
         save_preferences({"reviewer_names": settings["reviewer_names"]})
@@ -58,11 +45,7 @@ def load_preferences(legacy_names=None):
 
 
 def save_preferences(updates):
-    path = user_directory() / "settings.json"
-    with locked(path):
-        settings = load_settings(path)
-        settings.update(updates)
-        atomic_write(path, lambda stream: json.dump(settings, stream, indent=2))
+    update_settings(updates)
 
 
 def validate_performance(config):

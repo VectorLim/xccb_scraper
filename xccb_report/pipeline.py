@@ -16,6 +16,7 @@ from .filtering import (
     Eligibility,
     PHASE_RULE,
     REVIEWER_RULE,
+    activity_start_datetime,
     classify,
     eligibility,
     month_bounds,
@@ -46,6 +47,15 @@ def _manager_row(label, organization, group):
     )
 
 
+def _link_identity(cell):
+    url = cell.hyperlink.target if cell.hyperlink else ""
+    try:
+        doc_id, canonical = workspace_identity(url)
+        return url, doc_id, canonical, ""
+    except ValueError as exc:
+        return url, "", "", str(exc)
+
+
 def report(
     source,
     output,
@@ -55,6 +65,7 @@ def report(
     reader=None,
     *,
     on_progress=None,
+    on_stage=None,
     reporting_month=None,
     organization_cache=None,
     organization_query=None,
@@ -94,26 +105,71 @@ def report(
         activity_column = activity_header(headers)
         manager_index = headers.index("Author Manager")
         url_column = headers.index("Document WS URL")
-        source_rows = list(sheet.iter_rows(min_row=4))
+        source_rows = [
+            (cells, dict(zip(headers, (cell.value for cell in cells))))
+            for cells in sheet.iter_rows(min_row=4)
+            if any(cell.value is not None for cell in cells)
+        ]
+        date_kwargs = {"all_dates": True} if all_dates else {}
         decisions = {
             cells[0].row: eligibility(
-                dict(zip(headers, [cell.value for cell in cells])),
+                row,
                 config,
                 book.epoch,
                 now,
                 reporting_month,
-                **({"all_dates": True} if all_dates else {}),
+                **date_kwargs,
             )
-            for cells in source_rows
-            if any(cell.value is not None for cell in cells)
+            for cells, row in source_rows
         }
+        links = {}
+        admin_groups = {}
+        for cells, row in source_rows:
+            source_row = cells[0].row
+            url, doc_id, canonical, link_error = _link_identity(cells[url_column])
+            links[source_row] = (url, doc_id, canonical, link_error)
+            act_dt = activity_start_datetime(
+                row.get("Activity Start Date"), book.epoch, config["timezone"]
+            )
+            if (
+                not link_error
+                and doc_id
+                and "admin" in normalized(row.get("Reviewing Forum"))
+            ):
+                admin_groups.setdefault(doc_id, []).append((source_row, row, act_dt))
+
+        for doc_id, group in admin_groups.items():
+            if len(group) > 1 and any(act_dt is not None for _, _, act_dt in group):
+                winner_row, _, _ = max(
+                    group,
+                    key=lambda item: (
+                        item[2] is not None,
+                        item[2] or datetime.min,
+                        normalized(item[1].get(activity_column)) != "cancelled"
+                        if activity_column
+                        else True,
+                        -item[0],
+                    ),
+                )
+                for source_row, _, _ in group:
+                    if (
+                        source_row != winner_row
+                        and decisions[source_row].status == "Qualified"
+                    ):
+                        decisions[source_row] = Eligibility(
+                            "Duplicate",
+                            decisions[source_row].reasons
+                            + (
+                                f"Duplicate DocumentID {doc_id}; retained latest Activity Start Date row {winner_row}",
+                            ),
+                        )
+
         organization_started = time.monotonic()
         organizations, organization_issues = cache.resolve(
             [
-                cells[manager_index].value
-                for cells in source_rows
-                if cells[0].row in decisions
-                and decisions[cells[0].row].status == "Qualified"
+                row["Author Manager"]
+                for cells, row in source_rows
+                if decisions[cells[0].row].status == "Qualified"
             ],
             organization_query,
             batch_query=None if organization_query is not None else batch_query,
@@ -128,56 +184,57 @@ def report(
                 + next(iter(organization_issues.values()))
             )
 
-        retained_documents = {}
-        for cells in source_rows:
+        qualified_groups = {}
+        for cells, row in source_rows:
             source_row = cells[0].row
-            if source_row not in decisions:
+            if decisions[source_row].status == "Duplicate":
                 continue
-            organization = organizations.get(normalized(cells[manager_index].value))
-            decision = organization_eligibility(decisions[source_row], organization, codes)
-            if decision.status != "Qualified":
-                continue
-            link = cells[url_column].hyperlink
-            try:
-                document_id, _ = workspace_identity(link.target if link else "")
-            except ValueError:
-                continue
-            if document_id in retained_documents:
-                decisions[source_row] = Eligibility(
-                    "Duplicate",
-                    decision.reasons + (
-                        f"Duplicate DocumentID {document_id}; retained source row {retained_documents[document_id]}",
+            organization = organizations.get(normalized(row.get("Author Manager")))
+            decision = organization_eligibility(
+                decisions[source_row], organization, codes
+            )
+            decisions[source_row] = decision
+            url, doc_id, canonical, link_error = links[source_row]
+            if decision.status == "Qualified" and not link_error:
+                qualified_groups.setdefault(doc_id, []).append((source_row, row))
+
+        for doc_id, group in qualified_groups.items():
+            if len(group) > 1:
+                winner_row, _ = max(
+                    group,
+                    key=lambda item: (
+                        normalized(item[1].get(activity_column)) != "cancelled"
+                        if activity_column
+                        else True,
+                        -item[0],
                     ),
                 )
-            else:
-                retained_documents[document_id] = source_row
+                for source_row, _ in group:
+                    if source_row != winner_row:
+                        decisions[source_row] = Eligibility(
+                            "Duplicate",
+                            decisions[source_row].reasons
+                            + (
+                                f"Duplicate DocumentID {doc_id}; retained source row {winner_row}",
+                            ),
+                        )
 
         writer = ReportWriter(sheet, book.epoch)
         counts, groups, group_labels = Counter(), {}, {}
         rows = sorted(
             source_rows,
-            key=lambda cells: (
-                not bool(normalized(cells[manager_index].value)),
-                normalized(cells[manager_index].value),
+            key=lambda item: (
+                not bool(normalized(item[1].get("Author Manager"))),
+                normalized(item[1].get("Author Manager")),
             ),
         )
         # Output row numbers are fixed in source order before documents complete out of order.
         pending, ready = {}, []
         target_row, audit_row = 1, 1
-        for cells in rows:
-            if not any(c.value is not None for c in cells):
-                continue
-            row = dict(zip(headers, [c.value for c in cells]))
-            decision = decisions[cells[0].row]
-            organization = organizations.get(normalized(row.get("Author Manager")))
-            decision = organization_eligibility(decision, organization, codes)
-            ws_cell = cells[url_column]
-            url = ws_cell.hyperlink.target if ws_cell.hyperlink else ""
-            doc_id, canonical, link_error = "", "", ""
-            try:
-                doc_id, canonical = workspace_identity(url)
-            except ValueError as exc:
-                link_error = str(exc)
+        for cells, row in rows:
+            source_row = cells[0].row
+            decision = decisions[source_row]
+            url, doc_id, canonical, link_error = links[source_row]
             audit_row += 1
             if decision.status == "Qualified":
                 target_row += 1
@@ -202,6 +259,9 @@ def report(
                 pending.setdefault(doc_id, []).append(entry)
             else:
                 ready.append(entry)
+
+        if on_stage is not None:
+            on_stage(target_row - 1, len(pending))
 
         def resolve_document(entries):
             doc_id, canonical = entries[0][4:6]
@@ -274,6 +334,7 @@ def report(
             ) = entry
             value, matches, reference = "", [], ""
             document_title = ""
+            display_title = ""
             reasons = list(decision.reasons)
             check = "Not checked"
             key = normalized(row.get("Author Manager"))
@@ -294,7 +355,10 @@ def report(
                     reasons.extend([reason, evidence_reason])
                 if not document_title:
                     reasons.append("Document title unavailable from xCCB workspace")
-                writer.add_submission(target_row, cells, value, document_title)
+                display_title = document_title or " ".join(
+                    str(row.get("Document") or "").split()
+                )
+                writer.add_submission(target_row, cells, value, display_title)
                 result = value or "Unresolved Actions"
                 counts[result] += 1
                 group = groups.setdefault(key, Counter())
@@ -348,7 +412,7 @@ def report(
                     document = {
                         "result": value,
                         "document": doc_id,
-                        "title": document_title,
+                        "title": display_title,
                         "manager": row.get("Author Manager"),
                         "phase": row.get("Phase"),
                         "reviewers": row.get("Reviewer(s)"),
@@ -398,7 +462,10 @@ def report(
                 ["Qualified rows", counts["Qualified"]],
                 ["Excluded rows", counts["Excluded"]],
                 ["Duplicate rows skipped", counts["Duplicate"]],
-                ["Deduplication", "DocumentID; first eligible source row retained"],
+                [
+                    "Deduplication",
+                    "DocumentID; latest Admin Activity Start Date retained",
+                ],
                 ["Actions scope", config["action_scope"]],
                 ["Phase rule", PHASE_RULE],
                 ["Reviewer rule", REVIEWER_RULE],
