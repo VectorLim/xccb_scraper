@@ -303,27 +303,28 @@ def _query_rows(predicate):
             pass
 
     pyuber_err = None
-    try:
-        import PyUber
+    if oracle_err is None or os.getenv("XCCB_HRDS_DATASOURCE", "").strip():
+        try:
+            import PyUber
 
-        datasources = _pyuber_datasources(PyUber)
-        for attempt in range(2):
-            all_bad_ds = True
-            for ds in datasources:
-                try:
-                    conn = _pyuber_connect(PyUber, ds, user, password)
-                    cursor = conn.execute(sql)
-                    cols = [col[0].upper() for col in cursor.description]
-                    return [dict(zip(cols, row)) for row in cursor.fetchall()]
-                except Exception as exc:  # noqa: BLE001 - try next candidate datasource
-                    pyuber_err = exc
-                    if "BadDataSource" not in str(exc):
-                        all_bad_ds = False
-            if attempt == 0 and not all_bad_ds and _try_kinit(user, password):
-                continue
-            break
-    except ImportError:
-        pass
+            datasources = _pyuber_datasources(PyUber)
+            for attempt in range(2):
+                all_bad_ds = True
+                for ds in datasources:
+                    try:
+                        conn = _pyuber_connect(PyUber, ds, user, password)
+                        cursor = conn.execute(sql)
+                        cols = [col[0].upper() for col in cursor.description]
+                        return [dict(zip(cols, row)) for row in cursor.fetchall()]
+                    except Exception as exc:  # noqa: BLE001 - try next candidate datasource
+                        pyuber_err = exc
+                        if "BadDataSource" not in str(exc):
+                            all_bad_ds = False
+                if attempt == 0 and not all_bad_ds and _try_kinit(user, password):
+                    continue
+                break
+        except ImportError:
+            pass
 
     if oracle_err is not None and (
         explicit_dsn or pyuber_err is None or "BadDataSource" in str(pyuber_err)
