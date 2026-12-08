@@ -8,6 +8,7 @@ python3 -m pip install --no-cache-dir -r requirements-studioai.txt || {
   python3 -m pip install --no-cache-dir -r /tmp/reqs-base.txt
   python3 -m pip install --no-cache-dir requests-ntlm || true
 }
+python3 -m pip install --no-cache-dir oracledb || true
 
 export XCCB_STUDIOAI="${XCCB_STUDIOAI:-1}"
 export XCCB_SELF_CONTAINED="${XCCB_SELF_CONTAINED:-1}"

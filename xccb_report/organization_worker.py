@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 
 
@@ -39,6 +41,74 @@ def _user_variants(user):
         return []
     bare = user.split("\\", 1)[-1] if "\\" in user else user
     return [bare, user] if bare != user else [user]
+
+
+def _kerberos_principal(user):
+    if not user:
+        return ""
+    if "@" in user:
+        local, realm = user.split("@", 1)
+        realm = realm.upper()
+        if "." not in realm:
+            realm = f"{realm}.CORP.INTEL.COM"
+        return f"{local}@{realm}"
+    if "\\" in user:
+        domain, bare = user.split("\\", 1)
+    else:
+        domain = os.getenv("XCCB_DOMAIN", "AMR").strip() or "AMR"
+        bare = user
+    return f"{bare}@{domain.upper()}.CORP.INTEL.COM"
+
+
+def _try_kinit(user, password):
+    if os.name != "posix" or not (user and password):
+        return False
+    kinit = shutil.which("kinit")
+    principal = _kerberos_principal(user)
+    if not kinit or not principal:
+        return False
+    try:
+        completed = subprocess.run(
+            [kinit, principal],
+            input=password + "\n",
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        return completed.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _pyuber_datasources(pyuber):
+    custom_ds = os.getenv("XCCB_HRDS_DATASOURCE", "").strip()
+    if custom_ds:
+        return [custom_ds]
+    candidates = [
+        "ALL_EMPLOYEE_HRDS",
+        "EMPLOYEE_HRDS",
+        "ALL.EMPLOYEE_HRDS",
+        "HRDS",
+        "A_HRDS",
+        "AT_HRDS",
+        "D1D_PROD_HRDS",
+        "F25_PROD_HRDS",
+    ]
+    for attr in ("ListDataSources", "list_datasources", "get_datasources"):
+        fn = getattr(pyuber, attr, None)
+        if callable(fn):
+            try:
+                listed = fn() or []
+                for item in listed:
+                    name = str(item).strip()
+                    upper = name.upper()
+                    if name and ("HRDS" in upper or "EMPLOYEE" in upper) and name not in candidates:
+                        candidates.append(name)
+            except Exception:  # noqa: BLE001
+                pass
+            break
+    return candidates
 
 
 def _pyuber_connect(pyuber, datasource, user, password):
@@ -73,11 +143,26 @@ def _pyuber_connect(pyuber, datasource, user, password):
     return pyuber.connect(datasource=datasource)
 
 
+def _find_tns_dir():
+    for candidate in (
+        os.getenv("TNS_ADMIN", "").strip(),
+        "/etc/oracle",
+        "/usr/lib/oracle/network/admin",
+        str(Path(os.getenv("ORACLE_HOME", "")) / "network" / "admin")
+        if os.getenv("ORACLE_HOME")
+        else "",
+    ):
+        if candidate and (Path(candidate) / "tnsnames.ora").is_file():
+            return candidate
+    return None
+
+
 def _query_rows(predicate):
     sql = f"""SELECT WWID,
                 CCMAILNAME, SITECODE, ORGUNITCODE, ORGUNITDESCR, GL_COST_CENTER_DESCR
                 FROM ATHRDS_WORKER WHERE GENIEMPSTATUS NOT IN ('R', 'T') AND ({predicate})"""
     user, password = _oracle_credentials()
+    datasyncx_account = None
 
     try:
         import datasyncx
@@ -98,15 +183,19 @@ def _query_rows(predicate):
                 )
             )
             acc, pwd = account, account
+            datasyncx_account = (account, account)
         except Exception:  # noqa: BLE001 - fall back to configured XCCB/Oracle credentials
             if not (acc and pwd):
                 raise
-        return query_oracle(
-            acc=acc,
-            pwd=pwd,
-            node="ALL.EMPLOYEE_HRDS",
-            sql=sql,
-        ).to_dict(orient="records")
+        try:
+            return query_oracle(
+                acc=acc,
+                pwd=pwd,
+                node="ALL.EMPLOYEE_HRDS",
+                sql=sql,
+            ).to_dict(orient="records")
+        except Exception:  # noqa: BLE001 - fall through to PyUber / thin oracledb
+            pass
     except ImportError:
         pass
 
@@ -114,34 +203,53 @@ def _query_rows(predicate):
     try:
         import PyUber
 
-        custom_ds = os.getenv("XCCB_HRDS_DATASOURCE", "").strip()
-        datasources = (
-            [custom_ds]
-            if custom_ds
-            else ["ALL_EMPLOYEE_HRDS", "EMPLOYEE_HRDS", "ALL.EMPLOYEE_HRDS", "HRDS"]
-        )
-        for ds in datasources:
-            try:
-                conn = _pyuber_connect(PyUber, ds, user, password)
-                cursor = conn.execute(sql)
-                cols = [col[0].upper() for col in cursor.description]
-                return [dict(zip(cols, row)) for row in cursor.fetchall()]
-            except Exception as exc:  # noqa: BLE001 - try next candidate datasource
-                pyuber_err = exc
+        datasources = _pyuber_datasources(PyUber)
+        for attempt in range(2):
+            for ds in datasources:
+                try:
+                    conn = _pyuber_connect(PyUber, ds, user, password)
+                    cursor = conn.execute(sql)
+                    cols = [col[0].upper() for col in cursor.description]
+                    return [dict(zip(cols, row)) for row in cursor.fetchall()]
+                except Exception as exc:  # noqa: BLE001 - try next candidate datasource
+                    pyuber_err = exc
+            if attempt == 0 and _try_kinit(user, password):
+                continue
+            break
     except ImportError:
         pass
 
     explicit_dsn = os.getenv("XCCB_ORACLE_DSN", "").strip()
     dsn = explicit_dsn or "ALL.EMPLOYEE_HRDS"
     oracle_err = None
+    cred_pairs = []
+    if datasyncx_account is not None:
+        cred_pairs.append(datasyncx_account)
     if user and password:
+        for candidate_user in _user_variants(user):
+            cred_pairs.append((candidate_user, password))
+    if cred_pairs:
         try:
             import oracledb
 
-            for candidate_user in _user_variants(user):
+            tns_dir = _find_tns_dir()
+            connect_kwargs = {}
+            if tns_dir:
+                try:
+                    params = inspect.signature(oracledb.connect).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "config_dir" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    connect_kwargs["config_dir"] = tns_dir
+            for candidate_user, candidate_pwd in cred_pairs:
                 try:
                     with oracledb.connect(
-                        user=candidate_user, password=password, dsn=dsn
+                        user=candidate_user,
+                        password=candidate_pwd,
+                        dsn=dsn,
+                        **connect_kwargs,
                     ) as conn:
                         with conn.cursor() as cursor:
                             cursor.execute(sql)
@@ -227,9 +335,15 @@ def main():
             respond(result)
         return 0
     except Exception as exc:
-        codes = sorted(set(re.findall(r"(?:ORA|DPI|DPY)-\d+", str(exc))))
+        raw_msg = " ".join(str(exc).split())
+        user, password = _oracle_credentials()
+        for secret in (password, user):
+            if secret:
+                raw_msg = raw_msg.replace(secret, "***")
+        codes = sorted(set(re.findall(r"(?:ORA|DPI|DPY)-\d+", raw_msg)))
         missing = getattr(exc, "name", "") if isinstance(exc, ImportError) else ""
-        detail = ", ".join(part for part in [missing, *codes] if part)
+        snippet = raw_msg[:180] if raw_msg and not codes and not missing else ""
+        detail = ", ".join(part for part in [missing, *codes, snippet] if part)
         respond(
             {
                 "error": "DataSyncX HR lookup failed: "

@@ -74,13 +74,10 @@
           <div class="config-grid">
             <div id="config-source-col" class="field-group config-source-col">
               <div id="ssrs-panel" class="ssrs-panel"{% if not ssrs_enabled %} hidden{% endif %}>
-                <div class="field-header">
+                <div class="ssrs-header-row">
                   <span class="field-label">Live xCCB Report Server</span>
-                  <span class="field-hint">AT Integrated CCB · Last {{ ssrs_default_days | default(4) }} days</span>
-                </div>
-                <div class="ssrs-fetch-row">
-                  <button id="fetch-latest" type="button" class="button button-secondary">
-                    <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <button id="fetch-latest" type="button" class="button button-secondary button-sm">
+                    <svg class="icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
                       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                       <polyline points="7 10 12 15 17 10"></polyline>
                       <line x1="12" y1="15" x2="12" y2="3"></line>
@@ -88,32 +85,34 @@
                     <span>Fetch latest report</span>
                   </button>
                 </div>
-                <p id="ssrs-status" class="field-footnote field-error" role="status" hidden></p>
+                <div id="ssrs-loading" class="loading-bar" role="progressbar" aria-label="Fetching latest report" hidden></div>
+                <p id="ssrs-status" class="field-footnote" role="status" hidden></p>
               </div>
 
-              <div class="field-header">
-                <label for="workbook">Workbook (.xlsx)</label>
-              </div>
-              <div id="dropzone" class="dropzone">
-                <input id="workbook" name="workbook" type="file" accept=".xlsx" class="file-input">
-                <div class="dropzone-body">
-                  <div class="dropzone-icon" aria-hidden="true">
-                    <svg class="icon" viewBox="0 0 24 24" width="26" height="26">
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                      <polyline points="17 8 12 3 7 8"></polyline>
-                      <line x1="12" y1="3" x2="12" y2="15"></line>
-                    </svg>
+              <div class="workbook-section">
+                <div class="field-header">
+                  <label for="workbook">Workbook (.xlsx)</label>
+                  <div id="file-actions" class="inline-actions" hidden>
+                    <button id="clear-file" type="button" class="text-button">Remove selected file</button>
                   </div>
-                  <div class="dropzone-text">
-                    <span id="dropzone-label" class="dropzone-primary">Drop .xlsx workbook here or <span class="dropzone-browse">browse</span></span>
-                    <span id="file-meta" class="dropzone-secondary" hidden></span>
+                </div>
+                <div id="dropzone" class="dropzone">
+                  <input id="workbook" name="workbook" type="file" accept=".xlsx" class="file-input">
+                  <div class="dropzone-body">
+                    <div class="dropzone-icon" aria-hidden="true">
+                      <svg class="icon" viewBox="0 0 24 24" width="24" height="24">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                        <polyline points="17 8 12 3 7 8"></polyline>
+                        <line x1="12" y1="3" x2="12" y2="15"></line>
+                      </svg>
+                    </div>
+                    <div class="dropzone-text">
+                      <span id="dropzone-label" class="dropzone-primary">Drop .xlsx workbook here or <span class="dropzone-browse">browse</span></span>
+                      <span id="file-meta" class="dropzone-secondary" hidden></span>
+                    </div>
                   </div>
                 </div>
               </div>
-              <div id="file-actions" class="inline-actions" hidden>
-                <button id="clear-file" type="button" class="text-button">Remove selected file</button>
-              </div>
-
             </div>
 
             <div class="field-group config-names-col">
@@ -123,25 +122,28 @@
                   <span id="names-count" class="badge badge-neutral">0 names</span>
                 </div>
                 <div class="inline-actions">
-                  <button id="apply-names" type="button" class="button button-primary button-sm" hidden>Apply names</button>
                   <button id="reset-names" type="button" class="text-button">Reset defaults</button>
                   <button id="clear-names" type="button" class="text-button">Clear</button>
                 </div>
               </div>
-              <textarea id="names" name="names" rows="5" spellcheck="false" placeholder="One name per line, e.g. Surname, Given">{{ defaults | join('\n') }}</textarea>
-              <p id="names-status" class="field-footnote" role="status" hidden></p>
-
-              <div class="flagging-notes">
-                <p class="flagging-notes-title">How flagging works</p>
-                <ul>
-                  <li><strong>Eligible:</strong> Reviewing Forum includes <em>Admin</em>, excludes <em>WLA</em> / <em>LSI modification</em> phases, and Reviewer(s) is blank or matches a listed name.</li>
-                  <li><strong>Deduplication:</strong> Duplicate DocumentIDs keep only the latest Admin activity row.</li>
-                  <li><strong>Flawless (Yes):</strong> Live xCCB Actions verified and none were assigned by a listed name.</li>
-                  <li><strong>Actioned (No):</strong> At least one xCCB Action was assigned by a listed name.</li>
-                  <li><strong>Unresolved:</strong> Listed names empty, Actions unverified, or capture failed.</li>
-                </ul>
+              <textarea id="names" name="names" rows="6" spellcheck="false" placeholder="One name per line, e.g. Surname, Given">{{ defaults | join('\n') }}</textarea>
+              <div class="names-footer">
+                <button id="apply-names" type="button" class="button button-primary button-sm" hidden>Apply names</button>
+                <p id="names-status" class="field-footnote" role="status" hidden></p>
               </div>
+              <div id="names-loading" class="loading-bar" role="progressbar" aria-label="Updating listed names" hidden></div>
             </div>
+          </div>
+
+          <div class="flagging-notes">
+            <p class="flagging-notes-title">How flagging works</p>
+            <ul>
+              <li><strong>Eligible:</strong> Reviewing Forum includes <em>Admin</em>, excludes <em>WLA</em> / <em>LSI modification</em> phases, and Reviewer(s) is blank or matches a listed name.</li>
+              <li><strong>Deduplication:</strong> Duplicate DocumentIDs keep only the latest Admin activity row.</li>
+              <li><strong>Flawless (Yes):</strong> Live xCCB Actions verified and none were assigned by a listed name.</li>
+              <li><strong>Actioned (No):</strong> At least one xCCB Action was assigned by a listed name.</li>
+              <li><strong>Unresolved:</strong> Listed names empty, Actions unverified, or capture failed.</li>
+            </ul>
           </div>
 
           <div class="action-bar">
@@ -209,6 +211,7 @@
             </div>
             <p id="quality" class="quality-text" hidden></p>
             <p id="report-meta" class="report-meta"></p>
+            <div id="results-loading" class="loading-bar results-loading" role="progressbar" aria-label="Processing report" hidden></div>
           </div>
           <div class="results-actions">
             <button id="export-csv" type="button" class="button button-secondary">

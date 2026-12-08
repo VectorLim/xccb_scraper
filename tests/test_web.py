@@ -103,7 +103,10 @@ def test_ssrs_validates_parameters_and_builds_render_url(tmp_path, workbook, mon
     page = browser.get("/")
     assert page.status_code == 200
     assert b"Live xCCB Report Server" in page.data
-    assert b"Last 4 days" in page.data
+    assert b"Last 4 days" not in page.data
+    assert b"ssrs-loading" in page.data
+    assert b"names-loading" in page.data
+    assert b"results-loading" in page.data
     assert browser.get("/api/status").json["ssrs_enabled"] is True
 
     # Invalid forum and reversed/excessive date ranges are rejected with 400
@@ -1099,6 +1102,7 @@ def test_fetch_latest_ssrs_then_process_and_reapply_names_without_refetching(
         time.sleep(0.05)
     assert final is not None
     assert final["can_reapply"] is True
+    assert final["applied_names"] == ["Bob", "Alice"]
     assert {r[1]: r[0] for r in final["result"]["documents"]} == {"201": "No", "202": "No"}
     initial_reads = len(reader_calls)
     assert initial_reads > 0
@@ -1111,6 +1115,9 @@ def test_fetch_latest_ssrs_then_process_and_reapply_names_without_refetching(
     )
     assert reapplied.status_code == 200
     assert len(reader_calls) == initial_reads
+    assert reapplied.json["applied_names"] == ["Alice"]
+    assert reapplied.json["cache_hits"] == 2
+    assert reapplied.json["live_fetches"] == 0
     assert {r[1]: r[0] for r in reapplied.json["result"]["documents"]} == {
         "201": "Yes",
         "202": "No",
@@ -1124,13 +1131,40 @@ def test_fetch_latest_ssrs_then_process_and_reapply_names_without_refetching(
     )
     assert reapplied2.status_code == 200
     assert len(reader_calls) == initial_reads
+    assert reapplied2.json["applied_names"] == ["Bob"]
+    assert reapplied2.json["cache_hits"] == 1
+    assert reapplied2.json["live_fetches"] == 0
     assert {r[1]: r[0] for r in reapplied2.json["result"]["documents"]} == {"201": "No"}
 
-    # 5. Excel download reflects the updated listed names
-    with browser.get(f"/api/jobs/{key}/excel") as dl:
+    # 5. Re-processing the workbook in the same session also reuses cached evidence (0 new HTTP calls!)
+    with wb_path.open("rb") as fh:
+        reprocessed = browser.post(
+            "/api/jobs",
+            headers=BROWSER,
+            data={"workbook": (fh, "latest.xlsx"), "names": "Alice"},
+        )
+    assert reprocessed.status_code == 202
+    key2 = reprocessed.json["id"]
+    final2 = None
+    for _ in range(40):
+        poll2 = browser.get(f"/api/jobs/{key2}").json
+        if poll2["state"] == "complete":
+            final2 = poll2
+            break
+        time.sleep(0.05)
+    assert final2 is not None
+    assert final2["applied_names"] == ["Alice"]
+    assert len(reader_calls) == initial_reads
+    assert {r[1]: r[0] for r in final2["result"]["documents"]} == {
+        "201": "Yes",
+        "202": "No",
+    }
+
+    # 6. Excel download reflects the updated listed names
+    with browser.get(f"/api/jobs/{key2}/excel") as dl:
         assert dl.status_code == 200
         _, _, docs = read_results(BytesIO(dl.data))
-        assert [(d[1], d[0]) for d in docs] == [("201", "No")]
+        assert {(d[1], d[0]) for d in docs} == {("201", "Yes"), ("202", "No")}
 
 
 

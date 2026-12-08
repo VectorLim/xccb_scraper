@@ -25,10 +25,12 @@ const fileActions = element("file-actions");
 const clearFileBtn = element("clear-file");
 const ssrsPanel = element("ssrs-panel");
 const fetchLatestBtn = element("fetch-latest");
+const ssrsLoading = element("ssrs-loading");
 const ssrsStatus = element("ssrs-status");
 const namesInput = element("names");
 const namesCount = element("names-count");
 const namesStatus = element("names-status");
+const namesLoading = element("names-loading");
 const applyNamesBtn = element("apply-names");
 const resetNamesBtn = element("reset-names");
 const clearNamesBtn = element("clear-names");
@@ -56,6 +58,7 @@ const resultsSection = element("results");
 const qualityBadge = element("quality-badge");
 const qualityText = element("quality");
 const reportMeta = element("report-meta");
+const resultsLoading = element("results-loading");
 const exportCsvBtn = element("export-csv");
 const excelLink = element("excel");
 
@@ -145,6 +148,7 @@ let reapplyingNames = false;
 let canReapply = false;
 let lastAppliedNamesKey = "";
 let stagedUpload = null;
+let processedSourceLabel = "";
 let manualFile = null;
 let fileValid = false;
 let pollAbort = null;
@@ -407,6 +411,12 @@ function currentNamesKey() {
     .join("\n");
 }
 
+function namesKeyFromList(list) {
+  return parseUniqueNames((list || []).join("\n"))
+    .map((n) => n.toLowerCase())
+    .join("\n");
+}
+
 function updateConfigSummary() {
   const count = parseUniqueNames(namesInput.value).length;
   const namesLabel = plural(count, "name");
@@ -416,6 +426,8 @@ function updateConfigSummary() {
     sourceLabel = manualFile.name;
   } else if (stagedUpload) {
     sourceLabel = "Fetched: " + stagedUpload.filename;
+  } else if (processedSourceLabel && canReapply) {
+    sourceLabel = processedSourceLabel;
   }
   configSummary.textContent = sourceLabel + " · " + namesLabel;
   updateApplyNamesButton();
@@ -469,7 +481,7 @@ function validateSelectedFile() {
     fileValid = true;
     dropzone.dataset.hasFile = "true";
     dropzoneLabel.textContent = stagedUpload.filename;
-    fileMeta.textContent = formatBytes(stagedUpload.size) + " · Fetched from AT Integrated CCB · Ready to process";
+    fileMeta.textContent = formatBytes(stagedUpload.size) + " · Fetched from xCCB Report Server · Ready to process";
     fileMeta.hidden = false;
     fileActions.hidden = false;
   } else {
@@ -536,12 +548,14 @@ clearFileBtn.addEventListener("click", () => {
 fetchLatestBtn.addEventListener("click", async () => {
   if (active || fetchingLatest || !available || !ssrsAvailable) return;
   fetchingLatest = true;
-  ssrsStatus.textContent = "";
-  ssrsStatus.hidden = true;
+  ssrsLoading.hidden = false;
+  ssrsStatus.classList.remove("field-error");
+  ssrsStatus.textContent = "Fetching latest report from xCCB Report Server…";
+  ssrsStatus.hidden = false;
   showError("");
   updateButtons();
   const labelSpan = fetchLatestBtn.querySelector("span");
-  if (labelSpan) labelSpan.textContent = "Fetching latest report…";
+  if (labelSpan) labelSpan.textContent = "Fetching…";
   try {
     abortStagedUpload();
     workbookInput.value = "";
@@ -551,12 +565,16 @@ fetchLatestBtn.addEventListener("click", async () => {
       headers: { "X-Report-Request": "1" },
     });
     stagedUpload = fetched;
+    ssrsStatus.textContent = "";
+    ssrsStatus.hidden = true;
     validateSelectedFile();
   } catch (error) {
+    ssrsStatus.classList.add("field-error");
     ssrsStatus.textContent = error.message || "Could not fetch workbook from xCCB Report Server.";
     ssrsStatus.hidden = false;
   } finally {
     fetchingLatest = false;
+    ssrsLoading.hidden = true;
     if (labelSpan) labelSpan.textContent = "Fetch latest report";
     updateButtons();
   }
@@ -600,10 +618,12 @@ clearNamesBtn.addEventListener("click", () => setNames("", true));
 
 function updateButtons() {
   const busy = active || fetchingLatest || reapplyingNames;
-  processBtn.disabled = busy || !available || !fileValid;
+  processBtn.disabled = busy || !available || !(fileValid || (canReapply && Boolean(currentJobId)));
   workbookInput.disabled = busy;
   cancelBtn.hidden = !active;
   fetchLatestBtn.disabled = busy || !available || !ssrsAvailable;
+  resetNamesBtn.disabled = reapplyingNames;
+  clearNamesBtn.disabled = reapplyingNames;
   updateApplyNamesButton();
 }
 
@@ -1438,14 +1458,17 @@ exportCsvBtn.addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 
-function renderCompletedReport(data, jobId, allowReapply) {
+function renderCompletedReport(data, jobId, allowReapply, appliedNames) {
   result = data;
   canReapply = Boolean(allowReapply);
-  lastAppliedNamesKey = currentNamesKey();
+  lastAppliedNamesKey = Array.isArray(appliedNames)
+    ? namesKeyFromList(appliedNames)
+    : currentNamesKey();
 
   qualityBadge.hidden = true;
   qualityText.textContent = "";
   qualityText.hidden = true;
+  resultsLoading.hidden = true;
 
   const metaParts = [];
   if (result.counts) {
@@ -1471,13 +1494,15 @@ function renderCompletedReport(data, jobId, allowReapply) {
   renderManagersTable();
   renderSummaryTable();
   resultsSection.hidden = false;
-  updateApplyNamesButton();
+  updateConfigSummary();
+  updateButtons();
 }
 
-applyNamesBtn.addEventListener("click", async () => {
+async function runReapplyNames() {
   if (!canReapply || !currentJobId || active || reapplyingNames) return;
   reapplyingNames = true;
-  setNamesStatus("Updating report with listed names…");
+  namesLoading.hidden = false;
+  setNamesStatus("Checking listed names against cached xCCB data…");
   updateButtons();
   try {
     const updated = await api("api/jobs/" + currentJobId + "/names", {
@@ -1489,16 +1514,36 @@ applyNamesBtn.addEventListener("click", async () => {
       body: JSON.stringify({ names: namesInput.value }),
     });
     if (updated.result) {
-      renderCompletedReport(updated.result, currentJobId, updated.can_reapply);
-      setNamesStatus("Updated without reprocessing the workbook.");
+      renderCompletedReport(
+        updated.result,
+        currentJobId,
+        updated.can_reapply,
+        updated.applied_names
+      );
+      const cached = Number(updated.cache_hits || 0);
+      const fetched = Number(updated.live_fetches || 0);
+      if (fetched === 0) {
+        setNamesStatus(
+          cached > 0
+            ? `Updated from cache (${plural(cached, "cached paper")}, 0 re-queried).`
+            : "Updated listed names (0 live queries)."
+        );
+      } else {
+        setNamesStatus(
+          `Updated (${cached} cached, ${plural(fetched, "new paper")} queried).`
+        );
+      }
     }
   } catch (error) {
     setNamesStatus(error.message || "Could not update listed names.", true);
   } finally {
     reapplyingNames = false;
+    namesLoading.hidden = true;
     updateButtons();
   }
-});
+}
+
+applyNamesBtn.addEventListener("click", runReapplyNames);
 function describeActiveJob(job) {
   if (job.state === "queued") {
     return job.queue_position > 1
@@ -1550,6 +1595,7 @@ function applyLivePartial(job) {
   qualityText.textContent = statusText;
   qualityText.hidden = false;
   reportMeta.textContent = "Live results — rows populate as each submission finishes";
+  resultsLoading.hidden = false;
   excelLink.hidden = true;
   exportCsvBtn.disabled = liveDocuments.length === 0;
 
@@ -1593,10 +1639,15 @@ async function follow(id, revision = -1) {
     stopJobUi(job.state !== "complete" || !job.result);
     liveDocOffset = 0;
     liveDocuments = [];
+    resultsLoading.hidden = true;
 
+    let autoSyncNames = false;
     if (job.state === "complete" && job.result) {
-      renderCompletedReport(job.result, id, job.can_reapply);
+      renderCompletedReport(job.result, id, job.can_reapply, job.applied_names);
       setWorkspaceCollapsed(true);
+      autoSyncNames = Boolean(
+        canReapply && currentNamesKey() !== lastAppliedNamesKey
+      );
     } else if (job.message) {
       if (!resultsSection.hidden && result && result._live) {
         qualityBadge.textContent = job.state === "cancelled" ? "Cancelled" : "Failed";
@@ -1608,6 +1659,11 @@ async function follow(id, revision = -1) {
       }
       showError(job.message);
     }
+    active = false;
+    updateButtons();
+    refreshAvailability();
+    if (autoSyncNames) runReapplyNames();
+    return;
   } catch (error) {
     if (error.name === "AbortError") return;
     if (error.status !== 404) {
@@ -1616,6 +1672,7 @@ async function follow(id, revision = -1) {
       return;
     }
     stopJobUi(true);
+    resultsLoading.hidden = true;
     showError(error.message);
   }
   active = false;
@@ -1632,6 +1689,7 @@ cancelBtn.addEventListener("click", async () => {
   followTimer = null;
   if (pollAbort) pollAbort.abort();
   stopJobUi(true);
+  resultsLoading.hidden = true;
   liveDocOffset = 0;
   liveDocuments = [];
   if (!resultsSection.hidden && result && result._live) {
@@ -1661,6 +1719,10 @@ form.addEventListener("submit", async (event) => {
   validateSelectedFile();
   const file = manualFile;
   const staged = !file ? stagedUpload : null;
+  if (!file && !staged && canReapply && currentJobId) {
+    runReapplyNames();
+    return;
+  }
   if (!fileValid || (!file && !staged)) {
     dropzone.dataset.invalid = "true";
     fileMeta.textContent = "Fetch the latest report or choose an .xlsx workbook before processing.";
@@ -1680,6 +1742,7 @@ form.addEventListener("submit", async (event) => {
 
   active = true;
   canReapply = false;
+  processedSourceLabel = file ? file.name : staged ? staged.filename : "";
   setNamesStatus("");
   updateButtons();
   showError("");

@@ -373,24 +373,35 @@ h1 {
 }
 
 .config-form {
-  padding: 1.25rem;
+  padding: 1.35rem 1.4rem;
   display: flex;
   flex-direction: column;
-  gap: 1.15rem;
+  gap: 1.25rem;
 }
 
 .config-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.25rem;
-  align-items: start;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 1.5rem;
+  align-items: stretch;
 }
 
 .field-group {
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
+  gap: 0.55rem;
   min-width: 0;
+}
+
+.config-source-col {
+  gap: 1rem;
+}
+
+.workbook-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  flex: 1 1 auto;
 }
 
 .field-header {
@@ -399,6 +410,7 @@ h1 {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  min-height: 1.65rem;
 }
 
 .field-title-row {
@@ -425,15 +437,27 @@ label,
   font-weight: 500;
 }
 
-.ssrs-fetch-row {
+.ssrs-header-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.6rem;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.names-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.names-footer:empty {
+  display: none;
 }
 
 .flagging-notes {
-  margin-top: 0.35rem;
-  padding: 0.75rem 0.95rem;
+  padding: 0.85rem 1.05rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
@@ -446,15 +470,15 @@ label,
   font-weight: 650;
   font-size: 0.82rem;
   color: var(--text);
-  margin-bottom: 0.35rem;
+  margin-bottom: 0.45rem;
 }
 
 .flagging-notes ul {
   margin: 0;
   padding-left: 1.15rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.35rem 1.5rem;
 }
 
 .flagging-notes strong {
@@ -625,14 +649,16 @@ select:hover {
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
-  padding-bottom: 0.75rem;
-  margin-bottom: 0.25rem;
-  border-bottom: 1px solid var(--border);
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
 }
 
 textarea {
   resize: vertical;
-  min-height: 6.75rem;
+  min-height: 8.5rem;
+  flex: 1 1 auto;
   line-height: 1.45;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.88rem;
@@ -787,14 +813,49 @@ textarea {
   border-radius: 999px;
 }
 
+.loading-bar {
+  position: relative;
+  width: 100%;
+  height: 0.36rem;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+}
+
+.ssrs-panel .loading-bar {
+  background: var(--bg-elevated);
+}
+
+.loading-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--brand) 35%, var(--focus) 65%, transparent);
+  animation: loading-bar-slide 1.25s ease-in-out infinite;
+}
+
+.results-loading {
+  margin-top: 0.35rem;
+  max-width: 24rem;
+}
+
+@keyframes loading-bar-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
+}
+
 .progress-bar:indeterminate {
-  background: linear-gradient(90deg, var(--bg-subtle) 25%, var(--brand) 50%, var(--bg-subtle) 75%);
+  background: linear-gradient(90deg, var(--bg-subtle) 15%, var(--brand) 50%, var(--bg-subtle) 85%);
   background-size: 200% 100%;
-  animation: progress-slide 1.35s linear infinite;
+  animation: progress-slide 1.25s linear infinite;
 }
 
 .progress-bar:indeterminate::-webkit-progress-bar {
-  background: transparent;
+  background: linear-gradient(90deg, var(--bg-subtle) 15%, var(--brand) 50%, var(--bg-subtle) 85%);
+  background-size: 200% 100%;
+  animation: progress-slide 1.25s linear infinite;
 }
 
 .progress-bar:indeterminate::-moz-progress-bar {
@@ -1437,6 +1498,9 @@ body[data-col-resizing="true"] {
 
 @media (max-width: 52rem) {
   .config-grid {
+    grid-template-columns: 1fr;
+  }
+  .flagging-notes ul {
     grid-template-columns: 1fr;
   }
   .filters-grid {

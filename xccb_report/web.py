@@ -92,6 +92,7 @@ class Job:
     directory: Path
     names: list[str]
     created: float
+    applied_names: list[str] = field(init=False)
     state: str = "queued"
     updated: float = field(init=False)
     processed: int = 0
@@ -108,6 +109,7 @@ class Job:
 
     def __post_init__(self):
         self.updated = self.created
+        self.applied_names = list(self.names)
 
     @property
     def source(self):
@@ -370,7 +372,8 @@ def create_app(settings=None):
             "reviewer_names": list(job.names),
             "assigned_by_names": list(job.names),
             "action_scope": "document",
-            "reuse_evidence": False,
+            "reuse_evidence": True,
+            "live_cache_minutes": max(60, RESULT_SECONDS // 60),
         }
         reader_cls = app.config.get("LOCAL_READER") or WindowsReader
         reader = reader_cls(
@@ -388,7 +391,9 @@ def create_app(settings=None):
                         job.revision += 1
                         lock.notify_all()
 
-            def on_org_progress(_message):
+            def on_org_progress(message):
+                if isinstance(message, str) and message.startswith("Organization lookup warning:"):
+                    app.logger.warning("%s", message)
                 with lock:
                     if job.state == "running":
                         job.stage = "organizations"
@@ -420,7 +425,8 @@ def create_app(settings=None):
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             os.environ.setdefault("LOCALAPPDATA", str(cache_path.parent))
             org_cache = OrganizationCache(cache_path)
-            evidence_dir = job.directory / "evidence"
+            evidence_dir = job.owner_root / "evidence"
+            evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             report(
                 job.source,
                 job.output,
@@ -974,6 +980,7 @@ def create_app(settings=None):
                 "partial": partial,
                 "result": job.result,
                 "can_reapply": can_reapply,
+                "applied_names": list(job.applied_names),
             }
 
     @app.post("/api/jobs/<key>/names")
@@ -997,7 +1004,8 @@ def create_app(settings=None):
             job.reapplying = True
             source_path = job.source
             output_path = job.output
-            evidence_dir = job.directory / "evidence"
+            evidence_dir = job.owner_root / "evidence"
+            evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             next_output = job.directory / f"report-{secrets.token_hex(6)}.xlsx"
 
         config = app.config["REPORT_CONFIG"] | {
@@ -1029,6 +1037,9 @@ def create_app(settings=None):
             )
             validate_upload(next_output, app.config["MAX_EXPANDED_BYTES"])
             view = report_view(next_output)
+            summary_map = {row[0]: row[1] for row in view.get("summary", []) if row}
+            cache_hits = int(summary_map.get("Fresh evidence cache hits") or 0)
+            live_fetches = int(summary_map.get("Live document fetches") or 0)
             with lock:
                 current = jobs.get(key)
                 if current is not job or current.state != "complete":
@@ -1036,10 +1047,17 @@ def create_app(settings=None):
                     abort(404, "This report is unavailable or has expired.")
                 next_output.replace(output_path)
                 job.result = view
+                job.applied_names = list(new_names)
                 job.updated = monotonic()
                 job.revision += 1
                 lock.notify_all()
-            return {"result": view, "can_reapply": True}, 200
+            return {
+                "result": view,
+                "can_reapply": True,
+                "applied_names": list(new_names),
+                "cache_hits": cache_hits,
+                "live_fetches": live_fetches,
+            }, 200
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
