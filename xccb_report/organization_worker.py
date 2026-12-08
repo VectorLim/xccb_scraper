@@ -278,6 +278,8 @@ def _query_rows(predicate):
                                 dsn=dsn,
                                 **connect_kwargs,
                             ) as conn:
+                                if hasattr(conn, "call_timeout"):
+                                    conn.call_timeout = 25000
                                 with conn.cursor() as cursor:
                                     cursor.execute(sql)
                                     cols = [col[0].upper() for col in cursor.description]
@@ -368,7 +370,7 @@ def main():
             return 0
         literal = lambda value: "'" + value.replace("'", "''") + "'"
         predicate = " OR ".join(
-            "REGEXP_REPLACE(UPPER(TRIM(CCMAILNAME)), '[[:space:]]+', ' ') IN ("
+            "UPPER(TRIM(CCMAILNAME)) IN ("
             + ", ".join(literal(name) for name in names[start : start + 1000])
             + ")"
             for start in range(0, len(names), 1000)

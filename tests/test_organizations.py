@@ -145,7 +145,7 @@ def test_worker_uses_one_exact_full_name_sql_request(tmp_path, monkeypatch, caps
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"names": names})))
     assert organization_worker.main() == 0
     result = json.loads(capsys.readouterr().out)
-    assert len(calls) == 1 and calls[0].count("REGEXP_REPLACE(") == 2
+    assert len(calls) == 1 and calls[0].count("UPPER(TRIM(CCMAILNAME)) IN (") == 2
     assert "'O''BRIEN'" in calls[0] and calls[0].count("'DOE, JANE'") == 1
     assert "NICKNAME" not in calls[0] and "FIRSTNAME" not in calls[0] and " LIKE " not in calls[0]
     assert "GENIEMPSTATUS NOT IN ('R', 'T')" in calls[0]
