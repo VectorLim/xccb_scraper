@@ -29,7 +29,6 @@
         </div>
         <div>
           <h1>xCCB Flawless Submission Report</h1>
-          <p class="subtitle">Admin forum · Listed or blank reviewers · Excludes WLA &amp; LSI modification · Live xCCB Actions check</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -57,46 +56,43 @@
     </header>
 
     <main class="main-content">
-      <details id="workspace-panel" class="panel workspace-panel" open>
-        <summary class="workspace-summary">
+      <section id="workspace-panel" class="panel workspace-panel" data-collapsed="false">
+        <button id="workspace-toggle" type="button" class="workspace-summary" aria-expanded="true" aria-controls="config-source-col">
           <span class="workspace-title">
             <svg class="icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
               <use href="#i-file"></use>
             </svg>
             Workbook &amp; Reviewer Configuration
+            <svg class="icon workspace-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
           </span>
           <span id="config-summary" class="config-summary-pill">Select workbook</span>
-        </summary>
+        </button>
 
         <form id="report-form" class="config-form" novalidate>
           <div class="config-grid">
-            <div class="field-group">
+            <div id="config-source-col" class="field-group config-source-col">
               <div id="ssrs-panel" class="ssrs-panel"{% if not ssrs_enabled %} hidden{% endif %}>
                 <div class="field-header">
-                  <label for="ssrs-forum">Live xCCB Report Server</label>
-                  <span class="field-hint">Auto-fetch · Last {{ ssrs_default_days | default(4) }} days</span>
+                  <span class="field-label">Live xCCB Report Server</span>
+                  <span class="field-hint">AT Integrated CCB · Last {{ ssrs_default_days | default(4) }} days</span>
                 </div>
-                <select id="ssrs-forum" aria-label="CCB Forum">
-                  {% for forum_id, forum_label in ssrs_forums %}
-                  <option value="{{ forum_id }}"{% if forum_id == ssrs_default_forum %} selected{% endif %}>{{ forum_label }}</option>
-                  {% endfor %}
-                </select>
-                <div class="date-range-row">
-                  <label class="date-field">
-                    <span>Start date</span>
-                    <input id="ssrs-start" type="date" value="{{ ssrs_default_start }}">
-                  </label>
-                  <label class="date-field">
-                    <span>End date</span>
-                    <input id="ssrs-end" type="date" value="{{ ssrs_default_end }}">
-                  </label>
+                <div class="ssrs-fetch-row">
+                  <button id="fetch-latest" type="button" class="button button-secondary">
+                    <svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="7 10 12 15 17 10"></polyline>
+                      <line x1="12" y1="15" x2="12" y2="3"></line>
+                    </svg>
+                    <span>Fetch latest report</span>
+                  </button>
                 </div>
-                <p id="ssrs-status" class="field-footnote" role="status">Fetches <strong>ForumReviewers (Includes Metadata)</strong> live from xccbreports.intel.com, or drop an .xlsx file below to override.</p>
+                <p id="ssrs-status" class="field-footnote field-error" role="status" hidden></p>
               </div>
 
               <div class="field-header">
-                <label for="workbook">Manual workbook upload (optional)</label>
-                <span class="field-hint">Unencrypted .xlsx</span>
+                <label for="workbook">Workbook (.xlsx)</label>
               </div>
               <div id="dropzone" class="dropzone">
                 <input id="workbook" name="workbook" type="file" accept=".xlsx" class="file-input">
@@ -110,7 +106,7 @@
                   </div>
                   <div class="dropzone-text">
                     <span id="dropzone-label" class="dropzone-primary">Drop .xlsx workbook here or <span class="dropzone-browse">browse</span></span>
-                    <span id="file-meta" class="dropzone-secondary">Required columns on row 3: Author Manager, Reviewing Forum, Document WS URL</span>
+                    <span id="file-meta" class="dropzone-secondary" hidden></span>
                   </div>
                 </div>
               </div>
@@ -120,19 +116,31 @@
 
             </div>
 
-            <div class="field-group">
+            <div class="field-group config-names-col">
               <div class="field-header">
                 <div class="field-title-row">
                   <label for="names">Listed names</label>
                   <span id="names-count" class="badge badge-neutral">0 names</span>
                 </div>
                 <div class="inline-actions">
+                  <button id="apply-names" type="button" class="button button-primary button-sm" hidden>Apply names</button>
                   <button id="reset-names" type="button" class="text-button">Reset defaults</button>
                   <button id="clear-names" type="button" class="text-button">Clear</button>
                 </div>
               </div>
               <textarea id="names" name="names" rows="5" spellcheck="false" placeholder="One name per line, e.g. Surname, Given">{{ defaults | join('\n') }}</textarea>
-              <p class="field-footnote">Drives both the <strong>Reviewer(s)</strong> eligibility check and the <strong>Assigned By</strong> action classification.</p>
+              <p id="names-status" class="field-footnote" role="status" hidden></p>
+
+              <div class="flagging-notes">
+                <p class="flagging-notes-title">How flagging works</p>
+                <ul>
+                  <li><strong>Eligible:</strong> Reviewing Forum includes <em>Admin</em>, excludes <em>WLA</em> / <em>LSI modification</em> phases, and Reviewer(s) is blank or matches a listed name.</li>
+                  <li><strong>Deduplication:</strong> Duplicate DocumentIDs keep only the latest Admin activity row.</li>
+                  <li><strong>Flawless (Yes):</strong> Live xCCB Actions verified and none were assigned by a listed name.</li>
+                  <li><strong>Actioned (No):</strong> At least one xCCB Action was assigned by a listed name.</li>
+                  <li><strong>Unresolved:</strong> Listed names empty, Actions unverified, or capture failed.</li>
+                </ul>
+              </div>
             </div>
           </div>
 
@@ -157,7 +165,7 @@
             <p id="job-error" class="job-message" role="alert" hidden></p>
           </div>
         </form>
-      </details>
+      </section>
 
       <section id="kpi-section" class="kpi-grid" aria-label="Submission metrics" hidden>
         <button type="button" class="kpi-card kpi-interactive" data-kpi-filter="all" aria-pressed="true">
@@ -197,9 +205,9 @@
           <div class="results-status">
             <div class="results-title-row">
               <h2>Report results</h2>
-              <span id="quality-badge" class="badge">Complete</span>
+              <span id="quality-badge" class="badge" hidden></span>
             </div>
-            <p id="quality" class="quality-text"></p>
+            <p id="quality" class="quality-text" hidden></p>
             <p id="report-meta" class="report-meta"></p>
           </div>
           <div class="results-actions">

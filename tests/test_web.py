@@ -982,6 +982,158 @@ def test_self_contained_job_streams_partial_rows_incrementally(tmp_path, monkeyp
     assert saw_doc2_delta or final["state"] == "complete"
 
 
+def test_fetch_latest_ssrs_then_process_and_reapply_names_without_refetching(
+    tmp_path, monkeypatch
+):
+    import time
+
+    assert web.report_server.FORUMS == (("1002025", "AT Integrated CCB"),)
+
+    doc1_url = "https://xccb2.intel.com/Documents/DocumentWorkspace.aspx?DocumentID=201"
+    doc2_url = "https://xccb2.intel.com/Documents/DocumentWorkspace.aspx?DocumentID=202"
+    wb_path = tmp_path / "latest.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Forum Reviewers"])
+    sheet.append([])
+    sheet.append(
+        [
+            "Author Manager",
+            "Reviewing Forum",
+            "Document WS URL",
+            "Reviewer(s)",
+            "Phase",
+            "Document Submitted",
+        ]
+    )
+    sheet.append(["Manager A", "Admin", "Open", "", "Final", datetime(2025, 5, 1)])
+    sheet["C4"].hyperlink = doc1_url
+    sheet.append(["Manager B", "Admin", "Open", "Alice", "Final", datetime(2025, 5, 2)])
+    sheet["C5"].hyperlink = doc2_url
+    book.save(wb_path)
+    book.close()
+
+    ssrs_fetches = []
+    reader_calls = []
+
+    class CountingReader:
+        metrics = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, url):
+            reader_calls.append(url)
+            if "DocumentWorkspace.aspx" in url:
+                doc_id = "201" if "201" in url else "202"
+                return (
+                    f'<div id="View_DocumentTitleCell">'
+                    f'<a onclick="ViewOnlineDocument()">Doc{doc_id}.docx</a></div>'
+                    f'<iframe id="iFrameActions" '
+                    f'src="DocumentComponents.aspx?Component=Actions&amp;DocumentID={doc_id}"></iframe>'
+                )
+            doc_id = "201" if "201" in url else "202"
+            assigner = "Bob" if doc_id == "201" else "Alice"
+            return (
+                '<div>Actions</div><table class="action-panel"><tr><td>'
+                f'<a href="/Actions/CompleteDocumentAction.aspx?ActionID=1&amp;DocumentID={doc_id}">Action</a>'
+                f"<span>Assigned By: <b>{assigner}</b></span></td></tr></table>"
+            )
+
+    monkeypatch.setattr(
+        "xccb_report.organizations.query_directory_batch",
+        lambda names, python: {
+            "manager a": [
+                {"name": "Manager A", "wwid": "1", "organization_code": "A1", "organization": "Org A"}
+            ],
+            "manager b": [
+                {"name": "Manager B", "wwid": "2", "organization_code": "B1", "organization": "Org B"}
+            ],
+        },
+    )
+
+    def download(forum_id, start_date, end_date, destination, size_limit):
+        ssrs_fetches.append((forum_id, start_date, end_date))
+        destination.write_bytes(wb_path.read_bytes())
+
+    sc_app = ssrs_app(
+        download,
+        monkeypatch,
+        SELF_CONTAINED=True,
+        START_LOCAL_WORKER=True,
+        LOCAL_READER=CountingReader,
+        ORG_CACHE_PATH=str(tmp_path / "orgs.txt"),
+        REPORT_CONFIG=DEFAULTS | {"document_workers": 1, "request_interval_seconds": 0.1},
+    )
+    browser = sc_app.test_client()
+    page = browser.get("/")
+    assert page.status_code == 200
+    assert b"Fetch latest report" in page.data
+    assert b"How flagging works" in page.data
+    assert b"Required columns on row 3" not in page.data
+    assert b"Drives both the" not in page.data
+
+    # 1. Fetch latest workbook from SSRS into a staged upload
+    fetched = browser.post("/api/uploads/ssrs", headers=BROWSER)
+    assert fetched.status_code == 201
+    assert len(ssrs_fetches) == 1
+    assert ssrs_fetches[0][0] == "1002025"
+    upload_id = fetched.json["upload_id"]
+
+    # 2. Process the fetched workbook with Bob + Alice (no extra SSRS fetch)
+    started = browser.post(
+        f"/api/uploads/{upload_id}/complete",
+        headers=BROWSER,
+        json={"names": "Bob\nAlice"},
+    )
+    assert started.status_code == 202
+    assert len(ssrs_fetches) == 1
+    key = started.json["id"]
+
+    final = None
+    for _ in range(40):
+        poll = browser.get(f"/api/jobs/{key}").json
+        if poll["state"] == "complete":
+            final = poll
+            break
+        time.sleep(0.05)
+    assert final is not None
+    assert final["can_reapply"] is True
+    assert {r[1]: r[0] for r in final["result"]["documents"]} == {"201": "No", "202": "No"}
+    initial_reads = len(reader_calls)
+    assert initial_reads > 0
+
+    # 3. Exclude Bob without reprocessing the workbook: 0 new xCCB HTTP calls!
+    reapplied = browser.post(
+        f"/api/jobs/{key}/names",
+        headers=BROWSER,
+        json={"names": "Alice"},
+    )
+    assert reapplied.status_code == 200
+    assert len(reader_calls) == initial_reads
+    assert {r[1]: r[0] for r in reapplied.json["result"]["documents"]} == {
+        "201": "Yes",
+        "202": "No",
+    }
+
+    # 4. Exclude Alice and include only Bob: doc 202 is now excluded, doc 201 is No, still 0 HTTP calls!
+    reapplied2 = browser.post(
+        f"/api/jobs/{key}/names",
+        headers=BROWSER,
+        json={"names": "Bob"},
+    )
+    assert reapplied2.status_code == 200
+    assert len(reader_calls) == initial_reads
+    assert {r[1]: r[0] for r in reapplied2.json["result"]["documents"]} == {"201": "No"}
+
+    # 5. Excel download reflects the updated listed names
+    with browser.get(f"/api/jobs/{key}/excel") as dl:
+        assert dl.status_code == 200
+        _, _, docs = read_results(BytesIO(dl.data))
+        assert [(d[1], d[0]) for d in docs] == [("201", "No")]
+
+
+
 
 
 

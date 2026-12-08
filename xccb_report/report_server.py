@@ -9,14 +9,7 @@ from .site import create_ntlm_session
 REPORT_SERVER_HOST = "xccbreports.intel.com"
 REPORT_PATH = "/xCCB Reports/ForumReviewers (Includes Metadata)"
 DEFAULT_FORUM_ID = "1002025"
-FORUMS = (
-    ("1002025", "AT Integrated CCB"),
-    ("1000093", "ATM BGA Net Comm P CCB"),
-    ("1000068", "ATM CPU P CCB"),
-    ("1000083", "ATM FCBGA P CCB"),
-    ("1001219", "ATM P CCB"),
-    ("1004097", "Mfg CICD CCB"),
-)
+FORUMS = (("1002025", "AT Integrated CCB"),)
 FORUM_IDS = frozenset(forum_id for forum_id, _ in FORUMS)
 ALL_STATUS_IDS = (
     "1000005",  # Approved

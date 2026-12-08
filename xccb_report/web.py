@@ -103,6 +103,7 @@ class Job:
     revision: int = 0
     message: str = ""
     result: dict | None = None
+    reapplying: bool = False
     cancel_event: Event = field(default_factory=Event)
 
     def __post_init__(self):
@@ -120,7 +121,7 @@ class Job:
         shutil.rmtree(self.directory, ignore_errors=True)
         _prune_empty_dirs(self.directory.parent, stop_at)
 
-    def finish(self, state, *, message="", result=None):
+    def finish(self, state, *, message="", result=None, keep_source=False):
         self.cancel_event.set()
         self.state, self.updated = state, monotonic()
         self.stage = state
@@ -129,7 +130,8 @@ class Job:
         self.names.clear()
         self.documents.clear()
         self.managers.clear()
-        self.source.unlink(missing_ok=True)
+        if not keep_source:
+            self.source.unlink(missing_ok=True)
 
 
 def validate_upload(path, expanded_limit=None):
@@ -328,8 +330,8 @@ def create_app(settings=None):
         configured = app.config["REPORT_CONFIG"]["reviewer_names"]
         return list(configured if configured else worker_defaults)
 
-    def finish(job, state, *, message="", result=None):
-        job.finish(state, message=message, result=result)
+    def finish(job, state, *, message="", result=None, keep_source=False):
+        job.finish(state, message=message, result=result, keep_source=keep_source)
         lock.notify_all()
 
     def reap():
@@ -437,7 +439,7 @@ def create_app(settings=None):
             view = report_view(job.output)
             with lock:
                 if job.state == "running":
-                    finish(job, "complete", result=view)
+                    finish(job, "complete", result=view, keep_source=True)
         except Exception as exc:  # noqa: BLE001
             with lock:
                 if job.state == "running":
@@ -553,17 +555,12 @@ def create_app(settings=None):
         session.setdefault("owner", secrets.token_urlsafe(32))
         with lock:
             defaults = effective_defaults()
-        default_start, default_end = ssrs_client.default_dates()
         return render_template(
             "report.html",
             defaults=defaults,
             max_upload_mib=max_upload_mib,
             chunk_size=UPLOAD_CHUNK_BYTES,
             ssrs_enabled=ssrs_ready(),
-            ssrs_forums=report_server.FORUMS,
-            ssrs_default_forum=report_server.DEFAULT_FORUM_ID,
-            ssrs_default_start=default_start,
-            ssrs_default_end=default_end,
             ssrs_default_days=ssrs_client.default_days,
         )
 
@@ -625,6 +622,72 @@ def create_app(settings=None):
             jobs[key] = Job(owner, owner_root, job_dir, names, monotonic())
             lock.notify_all()
         return key
+
+    @app.post("/api/uploads/ssrs")
+    def fetch_ssrs_upload():
+        owner = session.get("owner")
+        if owner is None:
+            abort(403)
+        if not app.config["REPORTS_ENABLED"]:
+            abort(503, "Live reporting is disabled.")
+        if not ssrs_ready():
+            abort(503, "Live xCCB Report Server fetch is unavailable.")
+        forum_id, start_date, end_date = ssrs_client.parse_request()
+        upload_id = secrets.token_hex(16)
+        with lock:
+            reap()
+            if not worker_online():
+                abort(503, "The Windows worker is offline.")
+            if any(
+                is_owner(item, owner) and item.state in ACTIVE_STATES
+                for item in jobs.values()
+            ):
+                abort(
+                    409,
+                    "A report is already in progress in this browser session.",
+                )
+            owner_root, upload_dir = allocate_user_dir(owner, "uploads", upload_id)
+        staged = StagedUpload(
+            owner=owner,
+            owner_root=owner_root,
+            directory=upload_dir,
+            filename="ForumReviewers (Includes Metadata).xlsx",
+            created=monotonic(),
+        )
+        retained = False
+        try:
+            try:
+                ssrs_client.download_workbook(
+                    forum_id,
+                    start_date,
+                    end_date,
+                    staged.source,
+                    app.config["MAX_CONTENT_LENGTH"],
+                )
+            except report_server.WorkbookTooLarge:
+                abort(413, "Report Server workbook exceeds the upload size limit.")
+            try:
+                validate_upload(staged.source, app.config["MAX_EXPANDED_BYTES"])
+            except (BadZipFile, ValueError):
+                abort(400, UPLOAD_ERROR)
+            staged.size = staged.source.stat().st_size
+            staged.next_index = 1
+            staged.updated = monotonic()
+            with lock:
+                for existing_id, existing in list(uploads.items()):
+                    if is_owner(existing, owner):
+                        existing.cleanup(storage_root)
+                        del uploads[existing_id]
+                uploads[upload_id] = staged
+            retained = True
+            return {
+                "upload_id": upload_id,
+                "filename": staged.filename,
+                "size": staged.size,
+            }, 201
+        finally:
+            if not retained:
+                staged.cleanup(storage_root)
 
     @app.post("/api/uploads")
     def init_upload():
@@ -892,6 +955,12 @@ def create_app(settings=None):
                         ),
                     ),
                 }
+            can_reapply = bool(
+                job.state == "complete"
+                and app.config["SELF_CONTAINED"]
+                and local_credentials_ready()
+                and job.source.is_file()
+            )
             return {
                 "state": job.state,
                 "stage": job.stage,
@@ -904,7 +973,87 @@ def create_app(settings=None):
                 "message": job.message,
                 "partial": partial,
                 "result": job.result,
+                "can_reapply": can_reapply,
             }
+
+    @app.post("/api/jobs/<key>/names")
+    def reapply_names(key):
+        if not app.config["REPORTS_ENABLED"]:
+            abort(503, "Live reporting is disabled.")
+        if not (app.config["SELF_CONTAINED"] and local_credentials_ready()):
+            abort(503, "Fast name updates require self-contained mode.")
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or not isinstance(payload.get("names"), str):
+            abort(400, "Reviewer names must be text.")
+        new_names = parse_names(payload["names"])
+        with lock:
+            job = owned_job(key)
+            if job.state != "complete":
+                abort(409, "Wait for the current report to finish before updating names.")
+            if job.reapplying:
+                abort(409, "Name update is already in progress.")
+            if not job.source.is_file():
+                abort(409, "Source workbook is no longer available. Process the workbook again.")
+            job.reapplying = True
+            source_path = job.source
+            output_path = job.output
+            evidence_dir = job.directory / "evidence"
+            next_output = job.directory / f"report-{secrets.token_hex(6)}.xlsx"
+
+        config = app.config["REPORT_CONFIG"] | {
+            "reviewer_names": list(new_names),
+            "assigned_by_names": list(new_names),
+            "action_scope": "document",
+            "reuse_evidence": True,
+            "live_cache_minutes": max(60, RESULT_SECONDS // 60),
+        }
+        reader_cls = app.config.get("LOCAL_READER") or WindowsReader
+        reader = reader_cls(
+            interval=config["request_interval_seconds"],
+            transport=config["http_transport"],
+        )
+        try:
+            cache_path = Path(app.config["ORG_CACHE_PATH"])
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("LOCALAPPDATA", str(cache_path.parent))
+            org_cache = OrganizationCache(cache_path)
+            report(
+                source_path,
+                next_output,
+                config,
+                evidence_dir,
+                reader=reader,
+                all_dates=True,
+                organization_cache=org_cache,
+                include_local_paths=False,
+            )
+            validate_upload(next_output, app.config["MAX_EXPANDED_BYTES"])
+            view = report_view(next_output)
+            with lock:
+                current = jobs.get(key)
+                if current is not job or current.state != "complete":
+                    next_output.unlink(missing_ok=True)
+                    abort(404, "This report is unavailable or has expired.")
+                next_output.replace(output_path)
+                job.result = view
+                job.updated = monotonic()
+                job.revision += 1
+                lock.notify_all()
+            return {"result": view, "can_reapply": True}, 200
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            next_output.unlink(missing_ok=True)
+            msg = str(exc)
+            if "HTTP 401" in msg or "HTTP 403" in msg:
+                abort(503, "xCCB authentication failed (HTTP 401/403).")
+            abort(500, "Could not update listed names (" + type(exc).__name__ + ").")
+        finally:
+            close_fn = getattr(reader, "close", None)
+            if callable(close_fn):
+                close_fn()
+            with lock:
+                job.reapplying = False
 
     @app.post("/api/jobs/<key>/cancel")
     def cancel_job(key):

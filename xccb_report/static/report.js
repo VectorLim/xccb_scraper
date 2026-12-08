@@ -14,6 +14,7 @@ const statusPill = element("status-pill");
 const availability = element("availability");
 const themeToggle = element("theme-toggle");
 const workspacePanel = element("workspace-panel");
+const workspaceToggle = element("workspace-toggle");
 const configSummary = element("config-summary");
 const form = element("report-form");
 const dropzone = element("dropzone");
@@ -23,12 +24,12 @@ const fileMeta = element("file-meta");
 const fileActions = element("file-actions");
 const clearFileBtn = element("clear-file");
 const ssrsPanel = element("ssrs-panel");
-const ssrsForum = element("ssrs-forum");
-const ssrsStart = element("ssrs-start");
-const ssrsEnd = element("ssrs-end");
+const fetchLatestBtn = element("fetch-latest");
 const ssrsStatus = element("ssrs-status");
 const namesInput = element("names");
 const namesCount = element("names-count");
+const namesStatus = element("names-status");
+const applyNamesBtn = element("apply-names");
 const resetNamesBtn = element("reset-names");
 const clearNamesBtn = element("clear-names");
 const processBtn = element("process");
@@ -139,6 +140,11 @@ let ssrsAvailable = document.body.dataset.ssrsEnabled === "1";
 let currentJobId = safeSessionGet("job") || "";
 let active = Boolean(currentJobId);
 let available = false;
+let fetchingLatest = false;
+let reapplyingNames = false;
+let canReapply = false;
+let lastAppliedNamesKey = "";
+let stagedUpload = null;
 let manualFile = null;
 let fileValid = false;
 let pollAbort = null;
@@ -386,11 +392,19 @@ for (const field of [searchInput, dateMode, resultFilter, pageSizeSelect]) {
   });
 }
 
-function ssrsSelectionValid() {
-  if (!ssrsAvailable || !ssrsForum || !ssrsStart || !ssrsEnd) return false;
-  const start = ssrsStart.value;
-  const end = ssrsEnd.value;
-  return Boolean(ssrsForum.value && start && end && start <= end);
+function setWorkspaceCollapsed(collapsed) {
+  workspacePanel.dataset.collapsed = collapsed ? "true" : "false";
+  workspaceToggle.setAttribute("aria-expanded", String(!collapsed));
+}
+
+workspaceToggle.addEventListener("click", () => {
+  setWorkspaceCollapsed(workspacePanel.dataset.collapsed !== "true");
+});
+
+function currentNamesKey() {
+  return parseUniqueNames(namesInput.value)
+    .map((n) => n.toLowerCase())
+    .join("\n");
 }
 
 function updateConfigSummary() {
@@ -400,12 +414,36 @@ function updateConfigSummary() {
   let sourceLabel = "No workbook";
   if (manualFile) {
     sourceLabel = manualFile.name;
-  } else if (ssrsAvailable && ssrsForum) {
-    const forumName = ssrsForum.selectedOptions[0]?.textContent || "xCCB Report Server";
-    const range = ssrsStart.value && ssrsEnd.value ? ` (${ssrsStart.value} → ${ssrsEnd.value})` : "";
-    sourceLabel = "Live: " + forumName + range;
+  } else if (stagedUpload) {
+    sourceLabel = "Fetched: " + stagedUpload.filename;
   }
   configSummary.textContent = sourceLabel + " · " + namesLabel;
+  updateApplyNamesButton();
+}
+
+function updateApplyNamesButton() {
+  const show = Boolean(canReapply && currentJobId && result && !result._live && !active);
+  applyNamesBtn.hidden = !show;
+  if (!show) return;
+  const dirty = currentNamesKey() !== lastAppliedNamesKey;
+  applyNamesBtn.disabled = reapplyingNames || !dirty;
+  applyNamesBtn.textContent = reapplyingNames ? "Updating…" : "Apply names";
+}
+
+function setNamesStatus(message, isError = false) {
+  namesStatus.textContent = message || "";
+  namesStatus.classList.toggle("field-error", Boolean(isError));
+  namesStatus.hidden = !message;
+}
+
+function abortStagedUpload() {
+  if (!stagedUpload) return;
+  const id = stagedUpload.upload_id;
+  stagedUpload = null;
+  fetch("api/uploads/" + id + "/abort", {
+    method: "POST",
+    headers: { "X-Report-Request": "1" },
+  }).catch(() => {});
 }
 
 function validateSelectedFile() {
@@ -418,21 +456,22 @@ function validateSelectedFile() {
     dropzone.dataset.invalid = "true";
     dropzoneLabel.textContent = label;
     fileMeta.textContent = reason;
+    fileMeta.hidden = false;
   };
 
-  if (!file) {
-    fileValid = ssrsSelectionValid();
+  if (!file && !stagedUpload) {
+    fileValid = false;
     dropzoneLabel.replaceChildren("Drop .xlsx workbook here or ", h("span", "dropzone-browse", "browse"));
-    fileMeta.textContent = "Required columns on row 3: Author Manager, Reviewing Forum, Document WS URL";
+    fileMeta.textContent = "";
+    fileMeta.hidden = true;
     fileActions.hidden = true;
-    if (ssrsStatus && ssrsAvailable) {
-      if (ssrsStart.value && ssrsEnd.value && ssrsStart.value > ssrsEnd.value) {
-        ssrsStatus.textContent = "Start date must be on or before the end date.";
-      } else {
-        ssrsStatus.textContent =
-          "Fetches ForumReviewers (Includes Metadata) live from xccbreports.intel.com, or drop an .xlsx file below to override.";
-      }
-    }
+  } else if (!file && stagedUpload) {
+    fileValid = true;
+    dropzone.dataset.hasFile = "true";
+    dropzoneLabel.textContent = stagedUpload.filename;
+    fileMeta.textContent = formatBytes(stagedUpload.size) + " · Fetched from AT Integrated CCB · Ready to process";
+    fileMeta.hidden = false;
+    fileActions.hidden = false;
   } else {
     fileActions.hidden = false;
     if (!file.name.toLowerCase().endsWith(".xlsx")) {
@@ -444,6 +483,7 @@ function validateSelectedFile() {
       dropzone.dataset.hasFile = "true";
       dropzoneLabel.textContent = file.name;
       fileMeta.textContent = formatBytes(file.size) + " · Ready to process";
+      fileMeta.hidden = false;
     }
   }
   updateConfigSummary();
@@ -451,6 +491,7 @@ function validateSelectedFile() {
 }
 
 workbookInput.addEventListener("change", () => {
+  abortStagedUpload();
   manualFile = workbookInput.files[0] || null;
   validateSelectedFile();
 });
@@ -458,7 +499,7 @@ workbookInput.addEventListener("change", () => {
 for (const evt of ["dragenter", "dragover"]) {
   dropzone.addEventListener(evt, (event) => {
     event.preventDefault();
-    if (!active) dropzone.dataset.drag = "true";
+    if (!active && !fetchingLatest) dropzone.dataset.drag = "true";
   });
 }
 for (const evt of ["dragleave", "drop"]) {
@@ -467,13 +508,14 @@ for (const evt of ["dragleave", "drop"]) {
   });
 }
 dropzone.addEventListener("drop", (event) => {
-  if (active) {
+  if (active || fetchingLatest) {
     event.preventDefault();
     return;
   }
   const files = event.dataTransfer && event.dataTransfer.files;
   if (files && files.length) {
     event.preventDefault();
+    abortStagedUpload();
     manualFile = files[0];
     try {
       workbookInput.files = files;
@@ -485,17 +527,40 @@ dropzone.addEventListener("drop", (event) => {
 });
 
 clearFileBtn.addEventListener("click", () => {
+  abortStagedUpload();
   workbookInput.value = "";
   manualFile = null;
   validateSelectedFile();
 });
 
-for (const ctrl of [ssrsForum, ssrsStart, ssrsEnd]) {
-  if (!ctrl) continue;
-  ctrl.addEventListener("change", () => {
+fetchLatestBtn.addEventListener("click", async () => {
+  if (active || fetchingLatest || !available || !ssrsAvailable) return;
+  fetchingLatest = true;
+  ssrsStatus.textContent = "";
+  ssrsStatus.hidden = true;
+  showError("");
+  updateButtons();
+  const labelSpan = fetchLatestBtn.querySelector("span");
+  if (labelSpan) labelSpan.textContent = "Fetching latest report…";
+  try {
+    abortStagedUpload();
+    workbookInput.value = "";
+    manualFile = null;
+    const fetched = await api("api/uploads/ssrs", {
+      method: "POST",
+      headers: { "X-Report-Request": "1" },
+    });
+    stagedUpload = fetched;
     validateSelectedFile();
-  });
-}
+  } catch (error) {
+    ssrsStatus.textContent = error.message || "Could not fetch workbook from xCCB Report Server.";
+    ssrsStatus.hidden = false;
+  } finally {
+    fetchingLatest = false;
+    if (labelSpan) labelSpan.textContent = "Fetch latest report";
+    updateButtons();
+  }
+});
 
 function setNames(value, edited = true) {
   namesInput.value = value;
@@ -506,24 +571,40 @@ function setNames(value, edited = true) {
     safeSessionRemove("names-edited");
     safeSessionRemove("names");
   }
+  setNamesStatus("");
   updateConfigSummary();
+}
+
+for (const evt of ["focus", "click"]) {
+  namesInput.addEventListener(evt, () => {
+    if (workspacePanel.dataset.collapsed === "true") {
+      setWorkspaceCollapsed(false);
+    }
+  });
 }
 
 namesInput.addEventListener("input", () => {
   safeSessionSet("names-edited", "1");
   safeSessionSet("names", namesInput.value);
+  setNamesStatus("");
   updateConfigSummary();
+});
+namesInput.addEventListener("keydown", (evt) => {
+  if ((evt.ctrlKey || evt.metaKey) && evt.key === "Enter" && !applyNamesBtn.hidden && !applyNamesBtn.disabled) {
+    evt.preventDefault();
+    applyNamesBtn.click();
+  }
 });
 resetNamesBtn.addEventListener("click", () => setNames(namesInput.defaultValue, false));
 clearNamesBtn.addEventListener("click", () => setNames("", true));
 
 function updateButtons() {
-  processBtn.disabled = active || !available || !fileValid;
-  workbookInput.disabled = active;
+  const busy = active || fetchingLatest || reapplyingNames;
+  processBtn.disabled = busy || !available || !fileValid;
+  workbookInput.disabled = busy;
   cancelBtn.hidden = !active;
-  for (const ctrl of [ssrsForum, ssrsStart, ssrsEnd]) {
-    if (ctrl) ctrl.disabled = active || !ssrsAvailable;
-  }
+  fetchLatestBtn.disabled = busy || !available || !ssrsAvailable;
+  updateApplyNamesButton();
 }
 
 /* API & Upload */
@@ -1357,7 +1438,67 @@ exportCsvBtn.addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 
-/* Job Progress & Long-Polling */
+function renderCompletedReport(data, jobId, allowReapply) {
+  result = data;
+  canReapply = Boolean(allowReapply);
+  lastAppliedNamesKey = currentNamesKey();
+
+  qualityBadge.hidden = true;
+  qualityText.textContent = "";
+  qualityText.hidden = true;
+
+  const metaParts = [];
+  if (result.counts) {
+    updateKpis(result.counts);
+    if (result.counts["Unique documents"] !== undefined) {
+      metaParts.push(
+        plural(result.counts["Unique documents"], "unique xCCB document")
+          .replace(/^\d+/, (m) => Number(m).toLocaleString())
+      );
+    }
+    if (result.counts["Processing seconds"]) {
+      metaParts.push("Processed in " + result.counts["Processing seconds"] + "s");
+    }
+  }
+  reportMeta.textContent = metaParts.join(" · ");
+
+  excelLink.hidden = false;
+  excelLink.href = "api/jobs/" + jobId + "/excel";
+  exportCsvBtn.disabled = false;
+  indexReport(result);
+  currentPage = 1;
+  filterDocuments();
+  renderManagersTable();
+  renderSummaryTable();
+  resultsSection.hidden = false;
+  updateApplyNamesButton();
+}
+
+applyNamesBtn.addEventListener("click", async () => {
+  if (!canReapply || !currentJobId || active || reapplyingNames) return;
+  reapplyingNames = true;
+  setNamesStatus("Updating report with listed names…");
+  updateButtons();
+  try {
+    const updated = await api("api/jobs/" + currentJobId + "/names", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Report-Request": "1",
+      },
+      body: JSON.stringify({ names: namesInput.value }),
+    });
+    if (updated.result) {
+      renderCompletedReport(updated.result, currentJobId, updated.can_reapply);
+      setNamesStatus("Updated without reprocessing the workbook.");
+    }
+  } catch (error) {
+    setNamesStatus(error.message || "Could not update listed names.", true);
+  } finally {
+    reapplyingNames = false;
+    updateButtons();
+  }
+});
 function describeActiveJob(job) {
   if (job.state === "queued") {
     return job.queue_position > 1
@@ -1405,7 +1546,9 @@ function applyLivePartial(job) {
 
   qualityBadge.textContent = "Processing…";
   qualityBadge.className = "badge badge-info";
+  qualityBadge.hidden = false;
   qualityText.textContent = statusText;
+  qualityText.hidden = false;
   reportMeta.textContent = "Live results — rows populate as each submission finishes";
   excelLink.hidden = true;
   exportCsvBtn.disabled = liveDocuments.length === 0;
@@ -1452,42 +1595,15 @@ async function follow(id, revision = -1) {
     liveDocuments = [];
 
     if (job.state === "complete" && job.result) {
-      result = job.result;
-      const isDraft = String(result.status || "").startsWith("DRAFT");
-      qualityBadge.textContent = isDraft ? "DRAFT" : "Verified";
-      qualityBadge.className = "badge " + (isDraft ? "badge-warn" : "badge-yes");
-      qualityText.textContent = result.status || "";
-
-      const metaParts = [];
-      if (result.counts) {
-        updateKpis(result.counts);
-        if (result.counts["Unique documents"] !== undefined) {
-          metaParts.push(
-            plural(result.counts["Unique documents"], "unique xCCB document")
-              .replace(/^\d+/, (m) => Number(m).toLocaleString())
-          );
-        }
-        if (result.counts["Processing seconds"]) {
-          metaParts.push("Processed in " + result.counts["Processing seconds"] + "s");
-        }
-      }
-      reportMeta.textContent = metaParts.join(" · ");
-
-      excelLink.hidden = false;
-      excelLink.href = baseUrl + "/excel";
-      exportCsvBtn.disabled = false;
-      indexReport(result);
-      currentPage = 1;
-      filterDocuments();
-      renderManagersTable();
-      renderSummaryTable();
-      resultsSection.hidden = false;
-      workspacePanel.open = false;
+      renderCompletedReport(job.result, id, job.can_reapply);
+      setWorkspaceCollapsed(true);
     } else if (job.message) {
       if (!resultsSection.hidden && result && result._live) {
         qualityBadge.textContent = job.state === "cancelled" ? "Cancelled" : "Failed";
         qualityBadge.className = "badge badge-no";
+        qualityBadge.hidden = false;
         qualityText.textContent = job.message;
+        qualityText.hidden = false;
         reportMeta.textContent = "";
       }
       showError(job.message);
@@ -1521,7 +1637,9 @@ cancelBtn.addEventListener("click", async () => {
   if (!resultsSection.hidden && result && result._live) {
     qualityBadge.textContent = "Cancelled";
     qualityBadge.className = "badge badge-no";
+    qualityBadge.hidden = false;
     qualityText.textContent = "Report cancelled.";
+    qualityText.hidden = false;
     reportMeta.textContent = "";
   }
   try {
@@ -1542,26 +1660,16 @@ form.addEventListener("submit", async (event) => {
   event.preventDefault();
   validateSelectedFile();
   const file = manualFile;
-  const useSsrs = !file && ssrsSelectionValid();
-  if (!fileValid) {
-    if (!file && !ssrsAvailable) {
-      dropzone.dataset.invalid = "true";
-      fileMeta.textContent = "Choose a Forum Reviewers .xlsx workbook before processing.";
-    }
+  const staged = !file ? stagedUpload : null;
+  if (!fileValid || (!file && !staged)) {
+    dropzone.dataset.invalid = "true";
+    fileMeta.textContent = "Fetch the latest report or choose an .xlsx workbook before processing.";
+    fileMeta.hidden = false;
     return;
   }
 
   // Capture values before disabling inputs (disabled inputs are excluded by FormData(form)).
   const namesValue = namesInput.value;
-  const ssrsPayload = useSsrs
-    ? {
-        source: "ssrs",
-        forum_id: ssrsForum.value,
-        start_date: ssrsStart.value,
-        end_date: ssrsEnd.value,
-        names: namesValue,
-      }
-    : null;
   const useChunked = file && file.size > uploadChunkSize;
   let formData = null;
   if (file && !useChunked) {
@@ -1571,13 +1679,13 @@ form.addEventListener("submit", async (event) => {
   }
 
   active = true;
+  canReapply = false;
+  setNamesStatus("");
   updateButtons();
   showError("");
   progressPanel.hidden = false;
   setProgressIndeterminate();
-  jobStatus.textContent = useSsrs
-    ? "Fetching live workbook from xCCB Report Server…"
-    : "Uploading workbook…";
+  jobStatus.textContent = staged ? "Starting report…" : "Uploading workbook…";
   startElapsedClock(0);
 
   try {
@@ -1586,12 +1694,14 @@ form.addEventListener("submit", async (event) => {
       jobStatus.textContent = "Uploading workbook… " + Math.round((loaded / total) * 100) + "%";
     };
     let job;
-    if (useSsrs) {
-      job = await api("api/jobs", {
+    if (staged) {
+      job = await api("api/uploads/" + staged.upload_id + "/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Report-Request": "1" },
-        body: JSON.stringify(ssrsPayload),
+        body: JSON.stringify({ names: namesValue }),
       });
+      stagedUpload = null;
+      validateSelectedFile();
     } else {
       job = useChunked
         ? await uploadJobChunked(file, namesValue, onUploadProgress)
