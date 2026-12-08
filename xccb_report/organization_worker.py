@@ -182,7 +182,7 @@ def _init_oracle_thick(oracledb):
     if not callable(init_fn):
         return False, ""
     lib_dirs = _find_oracle_lib_dirs()
-    last_err = ""
+    first_err = ""
     for lib_dir in (*lib_dirs, None):
         try:
             if lib_dir:
@@ -191,9 +191,10 @@ def _init_oracle_thick(oracledb):
                 init_fn()
             return True, ""
         except Exception as exc:  # noqa: BLE001
-            last_err = str(exc)
+            if not first_err:
+                first_err = f"[{lib_dir or 'default'}] {exc}"
             continue
-    return False, last_err
+    return False, first_err
 
 
 def _find_tns_dir():
@@ -419,7 +420,7 @@ def main():
                 raw_msg = raw_msg.replace(secret, "***")
         codes = sorted(set(re.findall(r"(?:ORA|DPI|DPY)-\d+", raw_msg)))
         missing = getattr(exc, "name", "") if isinstance(exc, ImportError) else ""
-        snippet = raw_msg[:180] if raw_msg and not codes and not missing else ""
+        snippet = raw_msg[:220] if raw_msg and (not codes or "DPI-1047" in codes) and not missing else ""
         detail = ", ".join(part for part in [missing, *codes, snippet] if part)
         respond(
             {
