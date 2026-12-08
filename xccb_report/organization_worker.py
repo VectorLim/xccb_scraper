@@ -155,10 +155,16 @@ _HRDS_TNS_DESCRIPTOR = (
 
 def _find_oracle_lib_dirs():
     candidates = []
+    explicit_lib = os.getenv("XCCB_ORACLE_LIB_DIR", "").strip()
+    if explicit_lib:
+        candidates.append(Path(explicit_lib))
     oracle_home = os.getenv("ORACLE_HOME", "").strip()
     if oracle_home:
+        candidates.append(Path(oracle_home))
         candidates.append(Path(oracle_home) / "lib")
     for pattern in (
+        "/tmp/oracle_instantclient/instantclient*",
+        "/tmp/oracle_instantclient",
         "/usr/lib/oracle/*/client64/lib",
         "/usr/lib/oracle/*/client/lib",
         "/opt/oracle/instantclient*",
