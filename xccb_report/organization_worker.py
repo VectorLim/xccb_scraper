@@ -153,6 +153,40 @@ _HRDS_TNS_DESCRIPTOR = (
 )
 
 
+def _find_oracle_lib_dirs():
+    candidates = []
+    oracle_home = os.getenv("ORACLE_HOME", "").strip()
+    if oracle_home:
+        candidates.append(Path(oracle_home) / "lib")
+    for pattern in (
+        "/usr/lib/oracle/*/client64/lib",
+        "/usr/lib/oracle/*/client/lib",
+        "/opt/oracle/instantclient*",
+        "/usr/local/instantclient*",
+        "/usr/local/lib/instantclient*",
+    ):
+        for match in sorted(Path("/").glob(pattern.lstrip("/")), reverse=True):
+            if match.is_dir():
+                candidates.append(match)
+    return [str(p) for p in candidates if p.is_dir()]
+
+
+def _init_oracle_thick(oracledb):
+    init_fn = getattr(oracledb, "init_oracle_client", None)
+    if not callable(init_fn):
+        return False
+    for lib_dir in (None, *_find_oracle_lib_dirs()):
+        try:
+            if lib_dir:
+                init_fn(lib_dir=lib_dir)
+            else:
+                init_fn()
+            return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
 def _find_tns_dir():
     for candidate in (
         os.getenv("TNS_ADMIN", "").strip(),
@@ -233,28 +267,36 @@ def _query_rows(predicate):
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 ):
                     connect_kwargs["config_dir"] = tns_dir
+            thick_tried = False
             for dsn in dsns:
                 for candidate_user, candidate_pwd in cred_pairs:
-                    try:
-                        with oracledb.connect(
-                            user=candidate_user,
-                            password=candidate_pwd,
-                            dsn=dsn,
-                            **connect_kwargs,
-                        ) as conn:
-                            with conn.cursor() as cursor:
-                                cursor.execute(sql)
-                                cols = [col[0].upper() for col in cursor.description]
-                                return [dict(zip(cols, row)) for row in cursor.fetchall()]
-                    except Exception as exc:  # noqa: BLE001
-                        oracle_err = exc
-                        # If TNS alias resolution or TCP connect failed, skip remaining users for this DSN.
-                        err_text = str(exc)
-                        if any(
-                            code in err_text
-                            for code in ("DPY-4027", "DPY-4000", "DPY-6005", "ORA-12154")
-                        ):
+                    for _retry in range(2):
+                        try:
+                            with oracledb.connect(
+                                user=candidate_user,
+                                password=candidate_pwd,
+                                dsn=dsn,
+                                **connect_kwargs,
+                            ) as conn:
+                                with conn.cursor() as cursor:
+                                    cursor.execute(sql)
+                                    cols = [col[0].upper() for col in cursor.description]
+                                    return [dict(zip(cols, row)) for row in cursor.fetchall()]
+                        except Exception as exc:  # noqa: BLE001
+                            oracle_err = exc
+                            err_text = str(exc)
+                            if "DPY-3015" in err_text and not thick_tried:
+                                thick_tried = True
+                                if _init_oracle_thick(oracledb):
+                                    continue
                             break
+                    err_text = str(oracle_err)
+                    # If TNS alias resolution or TCP connect failed, skip remaining users for this DSN.
+                    if any(
+                        code in err_text
+                        for code in ("DPY-4027", "DPY-4000", "DPY-6005", "ORA-12154")
+                    ):
+                        break
         except ImportError:
             pass
 
