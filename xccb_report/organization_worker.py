@@ -2,6 +2,7 @@
 
 import ast
 import contextlib
+import importlib.util
 import inspect
 import io
 import json
@@ -216,6 +217,13 @@ def _query_rows(predicate):
                 CCMAILNAME, SITECODE, ORGUNITCODE, ORGUNITDESCR, GL_COST_CENTER_DESCR
                 FROM ATHRDS_WORKER WHERE GENIEMPSTATUS NOT IN ('R', 'T') AND ({predicate})"""
     user, password = _oracle_credentials()
+    explicit_dsn = os.getenv("XCCB_ORACLE_DSN", "").strip()
+    default_dsn = "ALL.EMPLOYEE_HRDS"
+    if os.getenv("XCCB_STUDIOAI") == "1" and not _find_tns_dir():
+        default_dsn = _HRDS_TNS_DESCRIPTOR
+    hr_credentials_configured = (
+        os.getenv("XCCB_ORACLE_USER", "").strip() and os.getenv("XCCB_ORACLE_PASSWORD")
+    )
     datasyncx_account = None
 
     try:
@@ -223,29 +231,29 @@ def _query_rows(predicate):
         from datasyncx.utils.oracle_db import query_oracle
 
         acc, pwd = user, password
-        try:
-            helper = Path(datasyncx.__file__).parent / "utils" / "get_user_email.py"
-            tree = ast.parse(helper.read_text(encoding="utf-8"))
-            account = next(
-                node.value.value
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Assign)
-                and isinstance(node.value, ast.Constant)
-                and any(
-                    isinstance(target, ast.Name) and target.id == "username"
-                    for target in node.targets
+        if not hr_credentials_configured:
+            try:
+                helper = Path(datasyncx.__file__).parent / "utils" / "get_user_email.py"
+                tree = ast.parse(helper.read_text(encoding="utf-8"))
+                account = next(
+                    node.value.value
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Constant)
+                    and any(
+                        isinstance(target, ast.Name) and target.id == "username"
+                        for target in node.targets
+                    )
                 )
-            )
-            acc, pwd = account, account
-            datasyncx_account = (account, account)
-        except Exception:  # noqa: BLE001 - fall back to configured XCCB/Oracle credentials
-            if not (acc and pwd):
-                raise
+                acc, pwd = datasyncx_account = (account, account)
+            except Exception:  # noqa: BLE001 - fall back to configured xCCB credentials
+                if not (acc and pwd):
+                    raise
         try:
             return query_oracle(
                 acc=acc,
                 pwd=pwd,
-                node="ALL.EMPLOYEE_HRDS",
+                node=explicit_dsn or default_dsn,
                 sql=sql,
             ).to_dict(orient="records")
         except Exception:  # noqa: BLE001 - fall through to PyUber / thin oracledb
@@ -253,7 +261,27 @@ def _query_rows(predicate):
     except ImportError:
         pass
 
-    explicit_dsn = os.getenv("XCCB_ORACLE_DSN", "").strip()
+    if datasyncx_account is None:
+        try:
+            spec = importlib.util.find_spec("datasyncx")
+            if spec and spec.origin:
+                helper = Path(spec.origin).parent / "utils" / "get_user_email.py"
+                if helper.is_file():
+                    tree = ast.parse(helper.read_text(encoding="utf-8"))
+                    account = next(
+                        node.value.value
+                        for node in ast.walk(tree)
+                        if isinstance(node, ast.Assign)
+                        and isinstance(node.value, ast.Constant)
+                        and any(
+                            isinstance(target, ast.Name) and target.id == "username"
+                            for target in node.targets
+                        )
+                    )
+                    datasyncx_account = (account, account)
+        except Exception:  # noqa: BLE001
+            pass
+
     dsns = [explicit_dsn] if explicit_dsn else ["ALL.EMPLOYEE_HRDS", _HRDS_TNS_DESCRIPTOR]
     oracle_err = None
     cred_pairs = []
