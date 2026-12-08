@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='report.css') }}">
   <script src="{{ url_for('static', filename='report.js') }}" defer></script>
 </head>
-<body data-max-upload-mib="{{ max_upload_mib | default(25) }}">
+<body data-chunk-size="{{ chunk_size | default(524288) }}" data-ssrs-enabled="{{ '1' if ssrs_enabled else '0' }}">
   <svg hidden aria-hidden="true">
     <symbol id="i-file" viewBox="0 0 24 24">
       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -71,12 +71,35 @@
         <form id="report-form" class="config-form" novalidate>
           <div class="config-grid">
             <div class="field-group">
+              <div id="ssrs-panel" class="ssrs-panel"{% if not ssrs_enabled %} hidden{% endif %}>
+                <div class="field-header">
+                  <label for="ssrs-forum">Live xCCB Report Server</label>
+                  <span class="field-hint">Auto-fetch · Last {{ ssrs_default_days | default(4) }} days</span>
+                </div>
+                <select id="ssrs-forum" aria-label="CCB Forum">
+                  {% for forum_id, forum_label in ssrs_forums %}
+                  <option value="{{ forum_id }}"{% if forum_id == ssrs_default_forum %} selected{% endif %}>{{ forum_label }}</option>
+                  {% endfor %}
+                </select>
+                <div class="date-range-row">
+                  <label class="date-field">
+                    <span>Start date</span>
+                    <input id="ssrs-start" type="date" value="{{ ssrs_default_start }}">
+                  </label>
+                  <label class="date-field">
+                    <span>End date</span>
+                    <input id="ssrs-end" type="date" value="{{ ssrs_default_end }}">
+                  </label>
+                </div>
+                <p id="ssrs-status" class="field-footnote" role="status">Fetches <strong>ForumReviewers (Includes Metadata)</strong> live from xccbreports.intel.com, or drop an .xlsx file below to override.</p>
+              </div>
+
               <div class="field-header">
-                <label for="workbook">Forum Reviewers workbook</label>
-                <span class="field-hint">Unencrypted .xlsx · max {{ max_upload_mib | default(25) }} MiB</span>
+                <label for="workbook">Manual workbook upload (optional)</label>
+                <span class="field-hint">Unencrypted .xlsx</span>
               </div>
               <div id="dropzone" class="dropzone">
-                <input id="workbook" name="workbook" type="file" accept=".xlsx" required class="file-input">
+                <input id="workbook" name="workbook" type="file" accept=".xlsx" class="file-input">
                 <div class="dropzone-body">
                   <div class="dropzone-icon" aria-hidden="true">
                     <svg class="icon" viewBox="0 0 24 24" width="26" height="26">
@@ -94,6 +117,7 @@
               <div id="file-actions" class="inline-actions" hidden>
                 <button id="clear-file" type="button" class="text-button">Remove selected file</button>
               </div>
+
             </div>
 
             <div class="field-group">
@@ -316,5 +340,6 @@
       </section>
     </main>
   </div>
+
 </body>
 </html>

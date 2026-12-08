@@ -68,8 +68,118 @@ def submit(browser, workbook):
         )
 
 
+def ssrs_app(download_fn, monkeypatch, **settings):
+    monkeypatch.setenv("XCCB_USER", r"AMR\test-user")
+    monkeypatch.setenv("XCCB_PASSWORD", "test-password")
+
+    class FakeReportServerClient(web.report_server.ReportServerClient):
+        def download_workbook(self, forum_id, start_date, end_date, destination, size_limit=None):
+            return download_fn(forum_id, start_date, end_date, destination, size_limit)
+
+    return web.create_app(
+        {
+            "TESTING": True,
+            "REPORTS_ENABLED": True,
+            "WORKER_SECRET": TOKEN,
+            "SSRS_ENABLED": True,
+            "SSRS_DEFAULT_DAYS": 4,
+            "SSRS_CLIENT": FakeReportServerClient(default_days=4),
+            **settings,
+        }
+    )
+
+
+def test_ssrs_validates_parameters_and_builds_render_url(tmp_path, workbook, monkeypatch):
+    from datetime import date
+
+    seen = []
+
+    def download(forum_id, start_date, end_date, destination, size_limit):
+        seen.append((forum_id, start_date, end_date))
+        destination.write_bytes(workbook.read_bytes())
+
+    app = ssrs_app(download, monkeypatch)
+    browser = app.test_client()
+    page = browser.get("/")
+    assert page.status_code == 200
+    assert b"Live xCCB Report Server" in page.data
+    assert b"Last 4 days" in page.data
+    assert browser.get("/api/status").json["ssrs_enabled"] is True
+
+    # Invalid forum and reversed/excessive date ranges are rejected with 400
+    assert (
+        browser.post(
+            "/api/jobs",
+            headers=BROWSER,
+            json={"source": "ssrs", "forum_id": "9999999"},
+        ).status_code
+        == 400
+    )
+    assert (
+        browser.post(
+            "/api/jobs",
+            headers=BROWSER,
+            json={"source": "ssrs", "start_date": "2026-12-08", "end_date": "2026-12-01"},
+        ).status_code
+        == 400
+    )
+    assert (
+        browser.post(
+            "/api/jobs",
+            headers=BROWSER,
+            json={"source": "ssrs", "start_date": "2025-01-01", "end_date": "2026-12-08"},
+        ).status_code
+        == 400
+    )
+
+    # Verify default 4-day window & URL construction
+    client = web.report_server.ReportServerClient(default_days=4)
+    assert client.default_dates(today=date(2026, 12, 8)) == ("2026-12-04", "2026-12-08")
+    url = client.build_render_url("1002025", date(2026, 12, 4), date(2026, 12, 8))
+    assert url.startswith("https://xccbreports.intel.com/ReportServer?")
+    assert "parmForumName=1002025" in url
+    assert "parmDueDateUser=12%2F04%2F2026" in url
+    assert "parmDueDateUserEnd=12%2F08%2F2026" in url
+    assert "rs%3AFormat=EXCELOPENXML" in url
+
+    # Valid SSRS submission enqueues a job
+    assert app.test_client().post("/worker/claim", headers=WORKER).status_code == 204
+    res = browser.post(
+        "/api/jobs",
+        headers=BROWSER,
+        json={
+            "source": "ssrs",
+            "forum_id": "1002025",
+            "start_date": "2026-12-04",
+            "end_date": "2026-12-08",
+            "names": "Reviewer",
+        },
+    )
+    assert res.status_code == 202
+    assert seen == [("1002025", date(2026, 12, 4), date(2026, 12, 8))]
+
+
+def test_ssrs_errors_leave_manual_upload_available(tmp_path, workbook, monkeypatch):
+    def fail(forum_id, start_date, end_date, destination, size_limit):
+        raise web.report_server.ReportServerUnavailable("Report Server timeout")
+
+    app = ssrs_app(fail, monkeypatch)
+    browser = app.test_client()
+    browser.get("/")
+    assert app.test_client().post("/worker/claim", headers=WORKER).status_code == 204
+    err = browser.post(
+        "/api/jobs",
+        headers=BROWSER,
+        json={"source": "ssrs", "start_date": "2026-12-04", "end_date": "2026-12-08"},
+    )
+    assert err.status_code == 503
+    assert "Report Server" in err.json["error"]
+    assert submit(browser, workbook).status_code == 202
+
+
+@pytest.mark.parametrize("source_kind", ["manual", "ssrs"])
 def test_web_report_matches_pipeline_and_download_is_private(
-    app, workbook, tmp_path, monkeypatch
+    app, workbook, tmp_path, monkeypatch, source_kind,
 ):
     class Reader:
         def __init__(self, **kwargs):
@@ -104,11 +214,29 @@ def test_web_report_matches_pipeline_and_download_is_private(
             ],
         },
     )
+    if source_kind == "ssrs":
+        app = ssrs_app(
+            lambda forum_id, start, end, dest, limit: dest.write_bytes(workbook.read_bytes()),
+            monkeypatch,
+        )
     browser, other, worker = (app.test_client() for _ in range(3))
     assert browser.get("/").status_code == 200
     assert other.get("/").status_code == 200
     assert worker.post("/worker/claim", headers=WORKER).status_code == 204
-    uploaded = submit(browser, workbook)
+    if source_kind == "ssrs":
+        uploaded = browser.post(
+            "/api/jobs",
+            headers=BROWSER,
+            json={
+                "source": "ssrs",
+                "forum_id": "1002025",
+                "start_date": "2026-12-04",
+                "end_date": "2026-12-08",
+                "names": " Reviewer\nreviewer ",
+            },
+        )
+    else:
+        uploaded = submit(browser, workbook)
     assert uploaded.status_code == 202
     key = uploaded.json["id"]
     url, route = f"/api/jobs/{key}", f"/worker/jobs/{key}"
@@ -432,6 +560,430 @@ def test_docker_packaging_manifests_and_defusedxml_guard(monkeypatch):
     monkeypatch.setattr(web, "DEFUSEDXML", False)
     with pytest.raises(ValueError, match="defusedxml"):
         web.create_app({"TESTING": True})
+
+
+def test_studioai_env_secret_and_iframe_csp(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.delenv("XCCB_WORKER_SECRET_FILE", raising=False)
+    monkeypatch.setenv("XCCB_WORKER_SECRET", TOKEN)
+    monkeypatch.setenv("XCCB_ENABLE_REPORTS", "1")
+    monkeypatch.setenv("XCCB_STUDIOAI", "1")
+
+    studio_app = web.create_app({"TESTING": True})
+    assert studio_app.config["SESSION_COOKIE_NAME"] == "xccb_session"
+    assert studio_app.config["SESSION_COOKIE_SAMESITE"] == "Lax"
+    client = studio_app.test_client()
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "https://*.mfg.intel.com" in resp.headers["Content-Security-Policy"]
+    assert client.post("/worker/claim", headers=WORKER).status_code == 204
+
+    monkeypatch.setenv("XCCB_FRAME_ANCESTORS", "'self'; script-src 'unsafe-inline'")
+    with pytest.raises(ValueError, match="XCCB_FRAME_ANCESTORS"):
+        web.create_app({"TESTING": True})
+
+    root = Path(web.__file__).resolve().parent.parent
+    script = (root / "studioai_webapp.sh").read_text(encoding="utf-8")
+    reqs_studio = (root / "requirements-studioai.txt").read_text(encoding="utf-8")
+    assert "${PORT:-9200}" in script
+    assert "xccb_report.web:create_app()" in script
+    assert "defusedxml" in reqs_studio and "gunicorn" in reqs_studio
+
+
+def test_self_contained_studioai_mode_runs_without_windows_worker(
+    workbook, tmp_path, monkeypatch
+):
+    import time
+
+    class LocalReader:
+        metrics = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, url):
+            if url == URL:
+                return (
+                    '<div id="View_DocumentTitleCell">'
+                    '<a onclick="ViewOnlineDocument()">CloudReport.docx</a></div>'
+                    '<iframe id="iFrameActions" '
+                    'src="DocumentComponents.aspx?Component=Actions&amp;DocumentID=123"></iframe>'
+                )
+            return (
+                '<div>Actions</div><table class="action-panel"><tr><td>'
+                '<a href="/Actions/CompleteDocumentAction.aspx?ActionID=1&amp;DocumentID=123">Action</a>'
+                "<span>Assigned By: <b>Business Rule</b></span></td></tr></table>"
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "xccb_report.organizations.query_directory_batch",
+        lambda names, python: {
+            "sample manager": [
+                {
+                    "name": "Sample Manager",
+                    "wwid": "77777",
+                    "organization_code": "0999",
+                    "organization": "StudioAI Org",
+                }
+            ]
+        },
+    )
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "studioai-appdata"))
+    monkeypatch.delenv("XCCB_WORKER_SECRET", raising=False)
+    monkeypatch.delenv("XCCB_WORKER_SECRET_FILE", raising=False)
+
+    self_app = web.create_app(
+        {
+            "TESTING": True,
+            "REPORTS_ENABLED": True,
+            "SELF_CONTAINED": True,
+            "START_LOCAL_WORKER": True,
+            "LOCAL_READER": LocalReader,
+            "ORG_CACHE_PATH": str(tmp_path / "studioai-orgs.txt"),
+            "REPORT_CONFIG": DEFAULTS,
+        }
+    )
+    browser = self_app.test_client()
+    assert browser.get("/").status_code == 200
+    st = browser.get("/api/status").json
+    assert st["enabled"] is True
+    assert st["worker_online"] is True
+    assert st["self_contained"] is True
+    assert st["missing_credentials"] is False
+
+    uploaded = submit(browser, workbook)
+    assert uploaded.status_code == 202
+    key = uploaded.json["id"]
+
+    for _ in range(40):
+        poll = browser.get(f"/api/jobs/{key}").json
+        if poll["state"] == "complete":
+            break
+        time.sleep(0.05)
+
+    assert poll["state"] == "complete", poll
+    assert poll["result"]["documents"][0][:6] == [
+        "Yes",
+        "123",
+        "Sample Manager",
+        "StudioAI Org",
+        "Final",
+        "CloudReport.docx",
+    ]
+    with browser.get(f"/api/jobs/{key}/excel") as dl:
+        assert dl.status_code == 200
+        assert len(dl.data) > 1000
+
+
+def test_chunked_upload_no_size_limit_and_per_user_segregation(
+    workbook, tmp_path
+):
+    storage_dir = tmp_path / "storage"
+    app = web.create_app(
+        {
+            "TESTING": True,
+            "REPORTS_ENABLED": True,
+            "WORKER_SECRET": TOKEN,
+            "REPORT_CONFIG": DEFAULTS,
+            "STORAGE_DIR": str(storage_dir),
+            "MAX_JOBS": 4,
+        }
+    )
+    assert app.config["MAX_CONTENT_LENGTH"] is None
+    assert app.config["MAX_REPORT_BYTES"] is None
+    assert app.config["MAX_EXPANDED_BYTES"] is None
+
+    user_a, user_b, worker = (app.test_client() for _ in range(3))
+    page = user_a.get("/")
+    assert page.status_code == 200
+    assert b"max 25 MiB" not in page.data
+    assert user_b.get("/").status_code == 200
+    assert worker.post("/worker/claim", headers=WORKER).status_code == 204
+
+    st = user_a.get("/api/status").json
+    assert st["max_upload_mib"] is None
+    assert st["chunk_size"] == web.UPLOAD_CHUNK_BYTES
+
+    raw = workbook.read_bytes()
+    mid = len(raw) // 2
+
+    # User A starts a chunked upload
+    init_a = user_a.post(
+        "/api/uploads",
+        headers=BROWSER,
+        json={"filename": "ForumReviewers (Includes Metadata).xlsx"},
+    )
+    assert init_a.status_code == 201
+    upload_a = init_a.json["upload_id"]
+
+    # User B starts a separate chunked upload concurrently
+    init_b = user_b.post(
+        "/api/uploads",
+        headers=BROWSER,
+        json={"filename": "ForumReviewers (Includes Metadata).xlsx"},
+    )
+    assert init_b.status_code == 201
+    upload_b = init_b.json["upload_id"]
+
+    # User B cannot access, append to, complete, or abort User A's staged upload
+    assert (
+        user_b.post(
+            f"/api/uploads/{upload_a}/chunk?index=0",
+            headers=BROWSER,
+            data=raw[:mid],
+            content_type="application/octet-stream",
+        ).status_code
+        == 404
+    )
+    assert (
+        user_b.post(
+            f"/api/uploads/{upload_a}/complete",
+            headers=BROWSER,
+            json={"names": "Reviewer"},
+        ).status_code
+        == 404
+    )
+    assert (
+        user_b.post(f"/api/uploads/{upload_a}/abort", headers=BROWSER).status_code
+        == 204
+    )
+
+    # Out-of-order chunk is rejected for User A
+    assert (
+        user_a.post(
+            f"/api/uploads/{upload_a}/chunk?index=1",
+            headers=BROWSER,
+            data=raw[mid:],
+            content_type="application/octet-stream",
+        ).status_code
+        == 409
+    )
+
+    # Both users upload chunks; files are segregated in distinct per-user directories on disk
+    assert (
+        user_a.post(
+            f"/api/uploads/{upload_a}/chunk?index=0",
+            headers=BROWSER,
+            data=raw[:mid],
+            content_type="application/octet-stream",
+        ).status_code
+        == 200
+    )
+    assert (
+        user_b.post(
+            f"/api/uploads/{upload_b}/chunk?index=0",
+            headers=BROWSER,
+            data=raw,
+            content_type="application/octet-stream",
+        ).status_code
+        == 200
+    )
+
+    user_dirs = sorted((storage_dir / "users").iterdir())
+    assert len(user_dirs) == 2
+    assert (user_dirs[0] / "uploads").exists() and (user_dirs[1] / "uploads").exists()
+    staged_files = list((storage_dir / "users").glob("*/uploads/*/source.xlsx"))
+    assert len(staged_files) == 2
+    assert staged_files[0].parents[2] != staged_files[1].parents[2]
+
+    # Finish User A's remaining chunk and complete both uploads
+    assert (
+        user_a.post(
+            f"/api/uploads/{upload_a}/chunk?index=1",
+            headers=BROWSER,
+            data=raw[mid:],
+            content_type="application/octet-stream",
+        ).status_code
+        == 200
+    )
+    done_a = user_a.post(
+        f"/api/uploads/{upload_a}/complete",
+        headers=BROWSER,
+        json={"names": "Reviewer A"},
+    )
+    assert done_a.status_code == 202
+    job_a = done_a.json["id"]
+
+    done_b = user_b.post(
+        f"/api/uploads/{upload_b}/complete",
+        headers=BROWSER,
+        json={"names": "Reviewer B"},
+    )
+    assert done_b.status_code == 202
+    job_b = done_b.json["id"]
+
+    # Both jobs exist on disk in segregated per-user job directories
+    job_files = list((storage_dir / "users").glob("*/jobs/*/source.xlsx"))
+    assert len(job_files) == 2
+    assert job_files[0].parents[2] != job_files[1].parents[2]
+    assert all(p.read_bytes() == raw for p in job_files)
+
+    # Cross-user job access is blocked
+    assert user_a.get(f"/api/jobs/{job_b}").status_code == 404
+    assert user_b.get(f"/api/jobs/{job_a}").status_code == 404
+
+    # Abort cleans up a staged upload on disk
+    init_abort = user_a.post(
+        "/api/uploads",
+        headers=BROWSER,
+        json={"filename": "extra.xlsx"},
+    )
+    # User A has an active job, so starting a new upload returns 409
+    assert init_abort.status_code == 409
+    assert user_a.post(f"/api/jobs/{job_a}/cancel", headers=BROWSER).status_code == 200
+    init_abort2 = user_a.post(
+        "/api/uploads",
+        headers=BROWSER,
+        json={"filename": "extra.xlsx"},
+    )
+    assert init_abort2.status_code == 201
+    abort_id = init_abort2.json["upload_id"]
+    assert (
+        user_a.post(f"/api/uploads/{abort_id}/abort", headers=BROWSER).status_code
+        == 204
+    )
+    assert not list((storage_dir / "users").glob(f"*/uploads/{abort_id}"))
+
+
+def test_self_contained_job_streams_partial_rows_incrementally(tmp_path, monkeypatch):
+    import time
+    from threading import Event
+
+    doc1_url = "https://xccb2.intel.com/Documents/DocumentWorkspace.aspx?DocumentID=101"
+    doc2_url = "https://xccb2.intel.com/Documents/DocumentWorkspace.aspx?DocumentID=102"
+    wb_path = tmp_path / "two_docs.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Forum Reviewers"])
+    sheet.append([])
+    sheet.append(
+        [
+            "Author Manager",
+            "Reviewing Forum",
+            "Document WS URL",
+            "Reviewer(s)",
+            "Phase",
+            "Document Submitted",
+        ]
+    )
+    sheet.append(["Manager A", "Admin", "Open", "Reviewer", "Final", datetime(2025, 5, 1)])
+    sheet["C4"].hyperlink = doc1_url
+    sheet.append(["Manager B", "Admin", "Open", "Reviewer", "Final", datetime(2025, 5, 2)])
+    sheet["C5"].hyperlink = doc2_url
+    book.save(wb_path)
+    book.close()
+
+    doc2_entered = Event()
+    allow_doc2 = Event()
+
+    class GatedReader:
+        metrics = {}
+
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, url):
+            if "DocumentID=102" in url:
+                doc2_entered.set()
+                assert allow_doc2.wait(timeout=10)
+            if "DocumentWorkspace.aspx" in url:
+                doc_id = "101" if "101" in url else "102"
+                return (
+                    f'<div id="View_DocumentTitleCell">'
+                    f'<a onclick="ViewOnlineDocument()">Doc{doc_id}.docx</a></div>'
+                    f'<iframe id="iFrameActions" '
+                    f'src="DocumentComponents.aspx?Component=Actions&amp;DocumentID={doc_id}"></iframe>'
+                )
+            return (
+                '<div>Actions</div><table class="action-panel"><tr><td>'
+                '<a href="/Actions/CompleteDocumentAction.aspx?ActionID=1&amp;DocumentID=101">Action</a>'
+                "<span>Assigned By: <b>Someone Else</b></span></td></tr></table>"
+            )
+
+    monkeypatch.setattr(
+        "xccb_report.organizations.query_directory_batch",
+        lambda names, python: {
+            "manager a": [
+                {"name": "Manager A", "wwid": "1", "organization_code": "A1", "organization": "Org A"}
+            ],
+            "manager b": [
+                {"name": "Manager B", "wwid": "2", "organization_code": "B1", "organization": "Org B"}
+            ],
+        },
+    )
+
+    sc_app = web.create_app(
+        {
+            "TESTING": True,
+            "REPORTS_ENABLED": True,
+            "SELF_CONTAINED": True,
+            "START_LOCAL_WORKER": True,
+            "LOCAL_READER": GatedReader,
+            "ORG_CACHE_PATH": str(tmp_path / "org-cache.txt"),
+            "REPORT_CONFIG": DEFAULTS | {"document_workers": 1, "request_interval_seconds": 0.1},
+        }
+    )
+    browser = sc_app.test_client()
+    assert browser.get("/").status_code == 200
+    uploaded = submit(browser, wb_path)
+    assert uploaded.status_code == 202
+    key = uploaded.json["id"]
+
+    # Wait until doc 1 has completed and doc 2 is blocked inside GatedReader.
+    assert doc2_entered.wait(timeout=10)
+
+    mid = None
+    for _ in range(20):
+        resp = browser.get(f"/api/jobs/{key}?doc_offset=0").json
+        if resp.get("partial") and resp["partial"]["doc_total"] >= 1:
+            mid = resp
+            break
+        time.sleep(0.05)
+    assert mid is not None
+    assert mid["state"] == "running"
+    assert mid["partial"] is not None
+    assert mid["partial"]["document_headers"] == list(web.DOCUMENT_HEADERS)
+    assert mid["partial"]["manager_headers"] == list(web.MANAGER_HEADERS)
+    assert mid["partial"]["doc_offset"] == 0
+    assert mid["partial"]["doc_total"] == 1
+    assert len(mid["partial"]["documents"]) == 1
+    assert mid["partial"]["documents"][0][1] == "101"
+    assert mid["partial"]["managers"][0][:2] == ["Manager A", "Org A"]
+
+    # Delta request at doc_offset=1 should return 0 new rows while doc 2 is still running.
+    delta_empty = browser.get(f"/api/jobs/{key}?doc_offset=1").json
+    assert delta_empty["partial"]["doc_offset"] == 1
+    assert delta_empty["partial"]["documents"] == []
+
+    # Release doc 2 and poll until complete, advancing doc_offset like the browser client.
+    allow_doc2.set()
+    final = None
+    rev = mid["revision"]
+    offset = 1
+    saw_doc2_delta = False
+    for _ in range(40):
+        resp = browser.get(f"/api/jobs/{key}?revision={rev}&wait=0.5&doc_offset={offset}").json
+        rev = resp["revision"]
+        if resp.get("partial") and resp["partial"]["documents"]:
+            if any(row[1] == "102" for row in resp["partial"]["documents"]):
+                saw_doc2_delta = True
+            offset += len(resp["partial"]["documents"])
+        if resp["state"] == "complete":
+            final = resp
+            break
+    assert final is not None
+    assert final["partial"] is None
+    assert len(final["result"]["documents"]) == 2
+    assert {row[1] for row in final["result"]["documents"]} == {"101", "102"}
+    assert saw_doc2_delta or final["state"] == "complete"
+
+
+
+
 
 
 

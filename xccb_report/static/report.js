@@ -22,6 +22,11 @@ const dropzoneLabel = element("dropzone-label");
 const fileMeta = element("file-meta");
 const fileActions = element("file-actions");
 const clearFileBtn = element("clear-file");
+const ssrsPanel = element("ssrs-panel");
+const ssrsForum = element("ssrs-forum");
+const ssrsStart = element("ssrs-start");
+const ssrsEnd = element("ssrs-end");
+const ssrsStatus = element("ssrs-status");
 const namesInput = element("names");
 const namesCount = element("names-count");
 const resetNamesBtn = element("reset-names");
@@ -81,11 +86,60 @@ const managerSearchInput = element("manager-search");
 const managersTable = element("managers");
 const summaryTable = element("summary-table");
 
-let maxUploadMib = Number(document.body.dataset.maxUploadMib) || 25;
-let currentJobId = sessionStorage.getItem("job") || "";
+function safeLocalGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeLocalSet(key, val) {
+  try {
+    localStorage.setItem(key, val);
+  } catch {
+    /* Storage unavailable */
+  }
+}
+
+function safeLocalRemove(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    /* Storage unavailable */
+  }
+}
+
+function safeSessionGet(key) {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSessionSet(key, val) {
+  try {
+    sessionStorage.setItem(key, val);
+  } catch {
+    /* Storage unavailable */
+  }
+}
+
+function safeSessionRemove(key) {
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    /* Storage unavailable */
+  }
+}
+
+let uploadChunkSize = Number(document.body.dataset.chunkSize) || 512 * 1024;
+let ssrsAvailable = document.body.dataset.ssrsEnabled === "1";
+let currentJobId = safeSessionGet("job") || "";
 let active = Boolean(currentJobId);
 let available = false;
-let selectedFile = null;
+let manualFile = null;
 let fileValid = false;
 let pollAbort = null;
 let followTimer = null;
@@ -93,6 +147,8 @@ let elapsedTimer = null;
 let jobStartedClient = 0;
 
 let result = null;
+let liveDocOffset = 0;
+let liveDocuments = [];
 let indexedDocs = [];
 let indexedManagers = [];
 let visibleDocCols = [];
@@ -104,7 +160,7 @@ let activeManager = "";
 let docSort = { col: -1, desc: false };
 let mgrSort = { col: -1, desc: false };
 let currentPage = 1;
-let density = sessionStorage.getItem("density") || "comfortable";
+let density = safeSessionGet("density") || "comfortable";
 let searchDebounce = null;
 
 const ACTIVITY_BADGE = {
@@ -289,7 +345,7 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
 }
 
-const savedTheme = localStorage.getItem("xccb-theme");
+const savedTheme = safeLocalGet("xccb-theme");
 applyTheme(
   savedTheme === "dark" || savedTheme === "light"
     ? savedTheme
@@ -301,11 +357,7 @@ applyTheme(
 themeToggle.addEventListener("click", () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   applyTheme(next);
-  try {
-    localStorage.setItem("xccb-theme", next);
-  } catch {
-    /* Storage disabled */
-  }
+  safeLocalSet("xccb-theme", next);
 });
 
 function applyDensity() {
@@ -317,40 +369,47 @@ applyDensity();
 
 densityToggle.addEventListener("click", () => {
   density = density === "compact" ? "comfortable" : "compact";
-  sessionStorage.setItem("density", density);
+  safeSessionSet("density", density);
   applyDensity();
 });
 
 /* Session Persistence */
-if (sessionStorage.getItem("names-edited") === "1") {
-  const savedNames = sessionStorage.getItem("names");
+if (safeSessionGet("names-edited") === "1") {
+  const savedNames = safeSessionGet("names");
   if (savedNames !== null) namesInput.value = savedNames;
 }
 for (const field of [searchInput, dateMode, resultFilter, pageSizeSelect]) {
-  const saved = sessionStorage.getItem(field.id);
+  const saved = safeSessionGet(field.id);
   if (saved !== null) field.value = saved;
   field.addEventListener(field.tagName === "SELECT" ? "change" : "input", () => {
-    sessionStorage.setItem(field.id, field.value);
+    safeSessionSet(field.id, field.value);
   });
 }
 
-function currentFile() {
-  if (!selectedFile && workbookInput.files && workbookInput.files[0]) {
-    selectedFile = workbookInput.files[0];
-  }
-  return selectedFile;
+function ssrsSelectionValid() {
+  if (!ssrsAvailable || !ssrsForum || !ssrsStart || !ssrsEnd) return false;
+  const start = ssrsStart.value;
+  const end = ssrsEnd.value;
+  return Boolean(ssrsForum.value && start && end && start <= end);
 }
 
 function updateConfigSummary() {
   const count = parseUniqueNames(namesInput.value).length;
   const namesLabel = plural(count, "name");
   namesCount.textContent = count === 0 ? "0 names (blank reviewers only)" : namesLabel;
-  const file = currentFile();
-  configSummary.textContent = (file ? file.name : "No workbook") + " · " + namesLabel;
+  let sourceLabel = "No workbook";
+  if (manualFile) {
+    sourceLabel = manualFile.name;
+  } else if (ssrsAvailable && ssrsForum) {
+    const forumName = ssrsForum.selectedOptions[0]?.textContent || "xCCB Report Server";
+    const range = ssrsStart.value && ssrsEnd.value ? ` (${ssrsStart.value} → ${ssrsEnd.value})` : "";
+    sourceLabel = "Live: " + forumName + range;
+  }
+  configSummary.textContent = sourceLabel + " · " + namesLabel;
 }
 
 function validateSelectedFile() {
-  const file = currentFile();
+  const file = manualFile;
   delete dropzone.dataset.hasFile;
   delete dropzone.dataset.invalid;
 
@@ -362,19 +421,22 @@ function validateSelectedFile() {
   };
 
   if (!file) {
-    fileValid = false;
+    fileValid = ssrsSelectionValid();
     dropzoneLabel.replaceChildren("Drop .xlsx workbook here or ", h("span", "dropzone-browse", "browse"));
     fileMeta.textContent = "Required columns on row 3: Author Manager, Reviewing Forum, Document WS URL";
     fileActions.hidden = true;
+    if (ssrsStatus && ssrsAvailable) {
+      if (ssrsStart.value && ssrsEnd.value && ssrsStart.value > ssrsEnd.value) {
+        ssrsStatus.textContent = "Start date must be on or before the end date.";
+      } else {
+        ssrsStatus.textContent =
+          "Fetches ForumReviewers (Includes Metadata) live from xccbreports.intel.com, or drop an .xlsx file below to override.";
+      }
+    }
   } else {
     fileActions.hidden = false;
     if (!file.name.toLowerCase().endsWith(".xlsx")) {
       setInvalid(file.name, "Invalid format — choose an unencrypted .xlsx workbook.");
-    } else if (file.size > maxUploadMib * 1024 * 1024) {
-      setInvalid(
-        file.name + " (" + formatBytes(file.size) + ")",
-        "File exceeds the " + maxUploadMib + " MiB upload limit."
-      );
     } else if (file.size === 0) {
       setInvalid(file.name, "Selected file is empty.");
     } else {
@@ -389,7 +451,7 @@ function validateSelectedFile() {
 }
 
 workbookInput.addEventListener("change", () => {
-  selectedFile = (workbookInput.files && workbookInput.files[0]) || null;
+  manualFile = workbookInput.files[0] || null;
   validateSelectedFile();
 });
 
@@ -412,11 +474,11 @@ dropzone.addEventListener("drop", (event) => {
   const files = event.dataTransfer && event.dataTransfer.files;
   if (files && files.length) {
     event.preventDefault();
-    selectedFile = files[0];
+    manualFile = files[0];
     try {
       workbookInput.files = files;
     } catch {
-      /* Fallback to selectedFile */
+      /* Fallback to manualFile */
     }
     validateSelectedFile();
   }
@@ -424,25 +486,32 @@ dropzone.addEventListener("drop", (event) => {
 
 clearFileBtn.addEventListener("click", () => {
   workbookInput.value = "";
-  selectedFile = null;
+  manualFile = null;
   validateSelectedFile();
 });
+
+for (const ctrl of [ssrsForum, ssrsStart, ssrsEnd]) {
+  if (!ctrl) continue;
+  ctrl.addEventListener("change", () => {
+    validateSelectedFile();
+  });
+}
 
 function setNames(value, edited = true) {
   namesInput.value = value;
   if (edited) {
-    sessionStorage.setItem("names-edited", "1");
-    sessionStorage.setItem("names", value);
+    safeSessionSet("names-edited", "1");
+    safeSessionSet("names", value);
   } else {
-    sessionStorage.removeItem("names-edited");
-    sessionStorage.removeItem("names");
+    safeSessionRemove("names-edited");
+    safeSessionRemove("names");
   }
   updateConfigSummary();
 }
 
 namesInput.addEventListener("input", () => {
-  sessionStorage.setItem("names-edited", "1");
-  sessionStorage.setItem("names", namesInput.value);
+  safeSessionSet("names-edited", "1");
+  safeSessionSet("names", namesInput.value);
   updateConfigSummary();
 });
 resetNamesBtn.addEventListener("click", () => setNames(namesInput.defaultValue, false));
@@ -452,6 +521,9 @@ function updateButtons() {
   processBtn.disabled = active || !available || !fileValid;
   workbookInput.disabled = active;
   cancelBtn.hidden = !active;
+  for (const ctrl of [ssrsForum, ssrsStart, ssrsEnd]) {
+    if (ctrl) ctrl.disabled = active || !ssrsAvailable;
+  }
 }
 
 /* API & Upload */
@@ -467,7 +539,7 @@ async function api(url, options) {
 function uploadJob(formData, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/jobs");
+    xhr.open("POST", "api/jobs");
     xhr.setRequestHeader("X-Report-Request", "1");
     xhr.responseType = "json";
     if (xhr.upload && onProgress) {
@@ -480,11 +552,7 @@ function uploadJob(formData, onProgress) {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(payload);
       } else {
-        const error = new Error(
-          xhr.status === 413
-            ? "Workbook exceeds the " + maxUploadMib + " MiB upload limit."
-            : payload.error || "Upload failed."
-        );
+        const error = new Error(payload.error || "Upload failed.");
         error.status = xhr.status;
         reject(error);
       }
@@ -496,16 +564,72 @@ function uploadJob(formData, onProgress) {
   });
 }
 
+async function uploadJobChunked(file, names, onProgress) {
+  const init = await api("api/uploads", {
+    method: "POST",
+    headers: {
+      "X-Report-Request": "1",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ filename: file.name }),
+  });
+  const uploadId = init.upload_id;
+  const chunkSize = Math.max(64 * 1024, Number(init.chunk_size) || uploadChunkSize);
+  try {
+    let offset = 0;
+    let index = 0;
+    while (offset < file.size) {
+      const slice = file.slice(offset, offset + chunkSize);
+      const response = await fetch("api/uploads/" + uploadId + "/chunk?index=" + index, {
+        method: "POST",
+        headers: {
+          "X-Report-Request": "1",
+          "Content-Type": "application/octet-stream",
+        },
+        body: slice,
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        const error = new Error(payload.error || "Upload failed (HTTP " + response.status + ").");
+        error.status = response.status;
+        throw error;
+      }
+      offset += slice.size;
+      index += 1;
+      if (onProgress) onProgress(offset, file.size);
+    }
+    return await api("api/uploads/" + uploadId + "/complete", {
+      method: "POST",
+      headers: {
+        "X-Report-Request": "1",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ names }),
+    });
+  } catch (error) {
+    fetch("api/uploads/" + uploadId + "/abort", {
+      method: "POST",
+      headers: { "X-Report-Request": "1" },
+    }).catch(() => {});
+    throw error;
+  }
+}
+
 async function refreshAvailability() {
   try {
-    const status = await api("/api/status");
-    if (status.max_upload_mib) maxUploadMib = status.max_upload_mib;
+    const status = await api("api/status");
+    if (status.chunk_size > 0) uploadChunkSize = status.chunk_size;
+    if (typeof status.ssrs_enabled === "boolean") {
+      ssrsAvailable = status.ssrs_enabled;
+      if (ssrsPanel) ssrsPanel.hidden = !ssrsAvailable;
+      validateSelectedFile();
+    }
     if (Array.isArray(status.default_names) && status.default_names.length > 0) {
       const syncedDefaults = status.default_names.join("\n");
       if (namesInput.defaultValue !== syncedDefaults) {
         namesInput.defaultValue = syncedDefaults;
       }
-      if (sessionStorage.getItem("names-edited") !== "1" && !namesInput.value.trim()) {
+      if (safeSessionGet("names-edited") !== "1" && !namesInput.value.trim()) {
         namesInput.value = syncedDefaults;
         updateConfigSummary();
       }
@@ -514,16 +638,22 @@ async function refreshAvailability() {
     if (!status.enabled) {
       statusPill.dataset.state = "disabled";
       availability.textContent = "Live reporting is disabled";
+    } else if (status.self_contained && status.missing_credentials) {
+      statusPill.dataset.state = "offline";
+      availability.textContent = "Set XCCB_USER & XCCB_PASSWORD in StudioAI Secrets";
     } else if (!status.worker_online) {
       statusPill.dataset.state = "offline";
       availability.textContent = "Windows worker offline";
     } else if (status.active_jobs > 0) {
       statusPill.dataset.state = "busy";
       availability.textContent =
-        "Windows worker online · " + plural(status.active_jobs, "active job");
+        (status.self_contained ? "StudioAI online · " : "Windows worker online · ") +
+        plural(status.active_jobs, "active job");
     } else {
       statusPill.dataset.state = "online";
-      availability.textContent = "Windows worker online";
+      availability.textContent = status.self_contained
+        ? "StudioAI online · Self-contained"
+        : "Windows worker online";
     }
   } catch {
     available = false;
@@ -555,7 +685,7 @@ function stopJobUi(clearStored = false) {
   stopElapsedClock();
   progressPanel.hidden = true;
   if (clearStored) {
-    sessionStorage.removeItem("job");
+    safeSessionRemove("job");
     currentJobId = "";
   }
 }
@@ -599,7 +729,7 @@ for (const btn of kpiButtons) {
   btn.addEventListener("click", () => {
     if (!result) return;
     resultFilter.value = btn.dataset.kpiFilter;
-    sessionStorage.setItem("result-filter", resultFilter.value);
+    safeSessionSet("result-filter", resultFilter.value);
     switchTab("submissions");
     currentPage = 1;
     filterDocuments();
@@ -638,9 +768,12 @@ for (const btn of tabButtons) {
 }
 
 /* Pre-index Report Data Once */
-function indexReport(data) {
+function indexReport(data, options = {}) {
   const docs = data.documents || [];
-  const hasActivity = docs.some((row) => String(row[7] || "").trim() !== "");
+  const isLive = Boolean(options.live);
+  const hasActivity =
+    (isLive && docs.length === 0) ||
+    docs.some((row) => String(row[7] || "").trim() !== "");
   visibleDocCols = data.document_headers
     .map((label, idx) => ({ idx, label }))
     .filter(({ idx }) => idx !== 7 || hasActivity);
@@ -687,15 +820,15 @@ function indexReport(data) {
     orgFilter,
     "All organizations",
     [...new Set(indexedDocs.map((d) => d.org))].sort((a, b) => a.localeCompare(b)),
-    sessionStorage.getItem("org-filter") || ""
+    (isLive ? orgFilter.value : "") || safeSessionGet("org-filter") || ""
   );
   populateSelect(
     phaseFilter,
     "All phases",
     [...new Set(indexedDocs.map((d) => d.phase))].sort((a, b) => a.localeCompare(b)),
-    sessionStorage.getItem("phase-filter") || ""
+    (isLive ? phaseFilter.value : "") || safeSessionGet("phase-filter") || ""
   );
-  populateDates(sessionStorage.getItem("submitted-date") || "");
+  populateDates((isLive ? dateSelect.value : "") || safeSessionGet("submitted-date") || "");
 }
 
 function populateSelect(selectEl, defaultLabel, values, selected) {
@@ -1110,14 +1243,14 @@ for (const [selectEl, storageKey] of [
   [dateSelect, "submitted-date"],
 ]) {
   selectEl.addEventListener("change", () => {
-    sessionStorage.setItem(storageKey, selectEl.value);
+    safeSessionSet(storageKey, selectEl.value);
     currentPage = 1;
     filterDocuments();
   });
 }
 
 dateMode.addEventListener("change", () => {
-  sessionStorage.removeItem("submitted-date");
+  safeSessionRemove("submitted-date");
   if (result) populateDates("");
   currentPage = 1;
   filterDocuments();
@@ -1154,7 +1287,7 @@ function resetAllFilters() {
   dateSelect.value = "";
   activeManager = "";
   for (const key of ["search", "result-filter", "org-filter", "phase-filter", "submitted-date"]) {
-    sessionStorage.removeItem(key);
+    safeSessionRemove(key);
   }
   currentPage = 1;
   filterDocuments();
@@ -1174,7 +1307,7 @@ document.addEventListener("keydown", (evt) => {
     searchInput.select();
   } else if (evt.key === "Escape" && evt.target === searchInput && searchInput.value) {
     searchInput.value = "";
-    sessionStorage.removeItem("search");
+    safeSessionRemove("search");
     currentPage = 1;
     filterDocuments();
   }
@@ -1244,13 +1377,55 @@ function describeActiveJob(job) {
   return `Processing · ${job.processed.toLocaleString()} submissions checked`;
 }
 
+function applyLivePartial(job) {
+  const partial = job.partial;
+  if (!partial) return;
+  const incoming = Array.isArray(partial.documents) ? partial.documents : [];
+  const offset = typeof partial.doc_offset === "number" ? partial.doc_offset : 0;
+  if (offset === 0) {
+    liveDocuments = incoming.slice();
+  } else if (offset === liveDocuments.length) {
+    if (incoming.length) liveDocuments.push(...incoming);
+  } else if (offset < liveDocuments.length) {
+    liveDocuments = liveDocuments.slice(0, offset).concat(incoming);
+  }
+  liveDocOffset = liveDocuments.length;
+
+  const statusText = describeActiveJob(job);
+  result = {
+    status: statusText,
+    document_headers: partial.document_headers || [],
+    manager_headers: partial.manager_headers || [],
+    documents: liveDocuments,
+    managers: Array.isArray(partial.managers) ? partial.managers : [],
+    summary: [],
+    counts: job.counts || {},
+    _live: true,
+  };
+
+  qualityBadge.textContent = "Processing…";
+  qualityBadge.className = "badge badge-info";
+  qualityText.textContent = statusText;
+  reportMeta.textContent = "Live results — rows populate as each submission finishes";
+  excelLink.hidden = true;
+  exportCsvBtn.disabled = liveDocuments.length === 0;
+
+  indexReport(result, { live: true });
+  filterDocuments();
+  renderManagersTable();
+  resultsSection.hidden = false;
+}
+
 async function follow(id, revision = -1) {
   if (!active || (currentJobId && currentJobId !== id)) return;
   currentJobId = id;
   clearTimeout(followTimer);
   followTimer = null;
-  const baseUrl = "/api/jobs/" + id;
-  const pollUrl = revision >= 0 ? `${baseUrl}?revision=${revision}&wait=8` : baseUrl;
+  const baseUrl = "api/jobs/" + id;
+  const pollUrl =
+    revision >= 0
+      ? `${baseUrl}?revision=${revision}&wait=8&doc_offset=${liveDocOffset}`
+      : `${baseUrl}?doc_offset=${liveDocOffset}`;
   pollAbort = new AbortController();
   progressPanel.hidden = false;
   showError("");
@@ -1266,12 +1441,15 @@ async function follow(id, revision = -1) {
       } else {
         setProgressIndeterminate();
       }
+      if (job.partial) applyLivePartial(job);
       const nextRev = typeof job.revision === "number" ? job.revision : revision;
       followTimer = setTimeout(() => follow(id, nextRev), revision < 0 ? 150 : 50);
       return;
     }
 
     stopJobUi(job.state !== "complete" || !job.result);
+    liveDocOffset = 0;
+    liveDocuments = [];
 
     if (job.state === "complete" && job.result) {
       result = job.result;
@@ -1295,7 +1473,9 @@ async function follow(id, revision = -1) {
       }
       reportMeta.textContent = metaParts.join(" · ");
 
+      excelLink.hidden = false;
       excelLink.href = baseUrl + "/excel";
+      exportCsvBtn.disabled = false;
       indexReport(result);
       currentPage = 1;
       filterDocuments();
@@ -1304,6 +1484,12 @@ async function follow(id, revision = -1) {
       resultsSection.hidden = false;
       workspacePanel.open = false;
     } else if (job.message) {
+      if (!resultsSection.hidden && result && result._live) {
+        qualityBadge.textContent = job.state === "cancelled" ? "Cancelled" : "Failed";
+        qualityBadge.className = "badge badge-no";
+        qualityText.textContent = job.message;
+        reportMeta.textContent = "";
+      }
       showError(job.message);
     }
   } catch (error) {
@@ -1330,8 +1516,16 @@ cancelBtn.addEventListener("click", async () => {
   followTimer = null;
   if (pollAbort) pollAbort.abort();
   stopJobUi(true);
+  liveDocOffset = 0;
+  liveDocuments = [];
+  if (!resultsSection.hidden && result && result._live) {
+    qualityBadge.textContent = "Cancelled";
+    qualityBadge.className = "badge badge-no";
+    qualityText.textContent = "Report cancelled.";
+    reportMeta.textContent = "";
+  }
   try {
-    await api("/api/jobs/" + id + "/cancel", {
+    await api("api/jobs/" + id + "/cancel", {
       method: "POST",
       headers: { "X-Report-Request": "1" },
     });
@@ -1347,38 +1541,71 @@ cancelBtn.addEventListener("click", async () => {
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   validateSelectedFile();
-  const file = currentFile();
-  if (!fileValid || !file) {
-    if (!file) {
+  const file = manualFile;
+  const useSsrs = !file && ssrsSelectionValid();
+  if (!fileValid) {
+    if (!file && !ssrsAvailable) {
       dropzone.dataset.invalid = "true";
       fileMeta.textContent = "Choose a Forum Reviewers .xlsx workbook before processing.";
     }
     return;
   }
 
-  // Construct FormData before disabling inputs (disabled inputs are excluded by FormData(form)).
-  const formData = new FormData();
-  formData.append("workbook", file, file.name);
-  formData.append("names", namesInput.value);
+  // Capture values before disabling inputs (disabled inputs are excluded by FormData(form)).
+  const namesValue = namesInput.value;
+  const ssrsPayload = useSsrs
+    ? {
+        source: "ssrs",
+        forum_id: ssrsForum.value,
+        start_date: ssrsStart.value,
+        end_date: ssrsEnd.value,
+        names: namesValue,
+      }
+    : null;
+  const useChunked = file && file.size > uploadChunkSize;
+  let formData = null;
+  if (file && !useChunked) {
+    formData = new FormData();
+    formData.append("workbook", file, file.name);
+    formData.append("names", namesValue);
+  }
 
   active = true;
   updateButtons();
   showError("");
   progressPanel.hidden = false;
   setProgressIndeterminate();
-  jobStatus.textContent = "Uploading workbook…";
+  jobStatus.textContent = useSsrs
+    ? "Fetching live workbook from xCCB Report Server…"
+    : "Uploading workbook…";
   startElapsedClock(0);
 
   try {
-    const job = await uploadJob(formData, (loaded, total) => {
+    const onUploadProgress = (loaded, total) => {
       setProgressDeterminate(loaded, total);
       jobStatus.textContent = "Uploading workbook… " + Math.round((loaded / total) * 100) + "%";
-    });
+    };
+    let job;
+    if (useSsrs) {
+      job = await api("api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Report-Request": "1" },
+        body: JSON.stringify(ssrsPayload),
+      });
+    } else {
+      job = useChunked
+        ? await uploadJobChunked(file, namesValue, onUploadProgress)
+        : await uploadJob(formData, onUploadProgress);
+    }
     resultsSection.hidden = true;
     kpiSection.hidden = true;
     result = null;
+    liveDocOffset = 0;
+    liveDocuments = [];
+    currentPage = 1;
+    summaryTable.replaceChildren();
     setProgressIndeterminate();
-    sessionStorage.setItem("job", job.id);
+    safeSessionSet("job", job.id);
     currentJobId = job.id;
     follow(job.id, -1);
   } catch (error) {
@@ -1389,7 +1616,7 @@ form.addEventListener("submit", async (event) => {
   }
 });
 
-/* Startup */
+/* Core Startup */
 syncColumnWidthRules();
 updateConfigSummary();
 validateSelectedFile();

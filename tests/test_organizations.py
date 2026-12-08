@@ -390,3 +390,75 @@ def test_auto_discovers_fallback_datasyncx_runtime_when_current_python_lacks_mod
     assert attempts == ["python315-no-dsx.exe", str(broken_py), str(fake_datasyncx_py)]
     assert orgs._discovered_runtime == ("python", fake_datasyncx_py)
 
+
+def test_worker_reuses_xccb_credentials_for_pyuber_and_oracledb(monkeypatch):
+    import sys
+    from xccb_report import organization_worker
+
+    monkeypatch.setitem(sys.modules, "datasyncx", None)
+    monkeypatch.delenv("XCCB_ORACLE_USER", raising=False)
+    monkeypatch.delenv("XCCB_ORACLE_PASSWORD", raising=False)
+    monkeypatch.delenv("XCCB_ORACLE_DSN", raising=False)
+    monkeypatch.setenv("XCCB_USER", "AMR\\svc_hr")
+    monkeypatch.setenv("XCCB_PASSWORD", "secret_pw")
+
+    pyuber_calls = []
+
+    class FakeCursor:
+        description = [
+            ("WWID",),
+            ("CCMAILNAME",),
+            ("SITECODE",),
+            ("ORGUNITCODE",),
+            ("ORGUNITDESCR",),
+            ("GL_COST_CENTER_DESCR",),
+        ]
+
+        def fetchall(self):
+            return [("1", "Doe, Jane", "KM", "001", "Exact Org", "Cost")]
+
+    def pyuber_connect(datasource=None, username=None, password=None):
+        pyuber_calls.append((datasource, username, password))
+        return SimpleNamespace(execute=lambda sql: FakeCursor())
+
+    monkeypatch.setitem(sys.modules, "PyUber", SimpleNamespace(connect=pyuber_connect))
+    rows = organization_worker._query_rows("1=1")
+    assert rows[0]["ORGUNITCODE"] == "001"
+    assert pyuber_calls == [("ALL_EMPLOYEE_HRDS", "svc_hr", "secret_pw")]
+
+    oracle_calls = []
+
+    def failing_pyuber(datasource=None, username=None, password=None):
+        raise RuntimeError("PyUber unavailable")
+
+    class FakeOracleCursor(FakeCursor):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql):
+            return None
+
+    class FakeOracleConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self):
+            return FakeOracleCursor()
+
+    def oracle_connect(user=None, password=None, dsn=None):
+        oracle_calls.append((user, password, dsn))
+        return FakeOracleConn()
+
+    monkeypatch.setitem(sys.modules, "PyUber", SimpleNamespace(connect=failing_pyuber))
+    monkeypatch.setitem(sys.modules, "oracledb", SimpleNamespace(connect=oracle_connect))
+    rows = organization_worker._query_rows("1=1")
+    assert rows[0]["ORGUNITDESCR"] == "Exact Org"
+    assert oracle_calls == [("svc_hr", "secret_pw", "ALL.EMPLOYEE_HRDS")]
+
+

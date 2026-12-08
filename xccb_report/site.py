@@ -80,8 +80,14 @@ def _cert_cbt_digest(der_bytes):
 
 
 class WindowsTrustAdapter(HTTPAdapter):
-    def __init__(self):
-        self.context = ssl.create_default_context()
+    def __init__(self, *, verify_ssl=True):
+        if verify_ssl:
+            ca_bundle = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
+            self.context = ssl.create_default_context(
+                cafile=ca_bundle if ca_bundle and Path(ca_bundle).is_file() else None
+            )
+        else:
+            self.context = ssl._create_unverified_context()
         super().__init__(max_retries=0)
 
     def build_connection_pool_key_attributes(self, request, verify, cert=None):
@@ -231,17 +237,176 @@ class _SspiNegotiateAuth(AuthBase):
         return request
 
 
+class _CredentialSpnegoAuth(AuthBase):
+    """Cross-platform SPNEGO/NTLM auth with RFC 5929 tls-server-end-point CBT for Linux containers."""
+
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+
+    def _cbt(self, spnego, peercert):
+        if not peercert:
+            return None
+        return spnego.channel_bindings.GssChannelBindings(
+            application_data=b"tls-server-end-point:" + _cert_cbt_digest(peercert)
+        )
+
+    def _authenticate(self, response, scheme, protocol, args):
+        import spnego
+
+        host = urlparse(response.request.url).hostname or ""
+        peercert = getattr(response, "peercert", None)
+        try:
+            ctx = spnego.client(
+                username=self.username,
+                password=self.password,
+                hostname=host,
+                service="HTTP",
+                channel_bindings=self._cbt(spnego, peercert),
+                protocol=protocol,
+            )
+            out_token = ctx.step()
+        except Exception as exc:  # noqa: BLE001
+            logging.debug("SPNEGO %s (%s) initial step failed: %s", scheme, protocol, exc)
+            return None
+        if not out_token:
+            return None
+
+        response.content
+        response.raw.release_conn()
+        req = response.request.copy()
+        if response.headers.get("set-cookie"):
+            req.headers["Cookie"] = response.headers["set-cookie"]
+        req.headers["Authorization"] = (
+            f"{scheme} {base64.b64encode(out_token).decode('ascii')}"
+        )
+        response2 = response.connection.send(req, **(dict(args, stream=False)))
+        if response2.status_code != 401:
+            response2.history.append(response)
+            return response2
+
+        match = re.search(
+            rf"\b{re.escape(scheme)}\s+([A-Za-z0-9+/=]+)",
+            response2.headers.get("WWW-Authenticate", ""),
+            re.I,
+        )
+        if not match:
+            response2.history.append(response)
+            return response2
+
+        try:
+            out_token2 = ctx.step(base64.b64decode(match.group(1)))
+        except Exception as exc:  # noqa: BLE001
+            logging.debug("SPNEGO %s (%s) challenge step failed: %s", scheme, protocol, exc)
+            response2.history.append(response)
+            return response2
+        if not out_token2:
+            response2.history.append(response)
+            return response2
+
+        response2.content
+        response2.raw.release_conn()
+        req2 = response2.request.copy()
+        if response2.headers.get("set-cookie"):
+            req2.headers["Cookie"] = response2.headers["set-cookie"]
+        req2.headers["Authorization"] = (
+            f"{scheme} {base64.b64encode(out_token2).decode('ascii')}"
+        )
+        response3 = response2.connection.send(req2, **args)
+        response3.history.extend((response, response2))
+        return response3
+
+    def _response_hook(self, response, **kwargs):
+        if response.status_code != 401 or "Authorization" in response.request.headers:
+            return response
+        current = response
+        candidates = (
+            ("NTLM", "ntlm"),
+            ("Negotiate", "ntlm"),
+            ("Negotiate", "negotiate"),
+        )
+        for scheme, protocol in candidates:
+            offered = current.headers.get("WWW-Authenticate", "")
+            if scheme.lower() not in offered.lower():
+                continue
+            updated = self._authenticate(current, scheme, protocol, kwargs)
+            if updated is not None:
+                if updated.status_code != 401:
+                    return updated
+                current = updated
+        return current
+
+    def __call__(self, request):
+        request.headers["Connection"] = "Keep-Alive"
+        request.register_hook("response", self._response_hook)
+        return request
+
+
+def _build_credential_auth(username, password):
+    domain_user = username.strip()
+    if "\\" not in domain_user and "@" not in domain_user:
+        domain = os.getenv("XCCB_DOMAIN", "AMR").strip() or "AMR"
+        domain_user = f"{domain}\\{domain_user}"
+    try:
+        import spnego  # noqa: F401
+
+        return _CredentialSpnegoAuth(domain_user, password)
+    except ImportError:
+        from requests_ntlm import HttpNtlmAuth
+
+        return HttpNtlmAuth(domain_user, password, send_cbt=True)
+
+
+def create_ntlm_session(username="", password="", *, verify_ssl=None):
+    session = requests.Session()
+    if verify_ssl is None:
+        verify_ssl = os.getenv("XCCB_SSL_VERIFY", "1").strip() != "0"
+    user = (username or "").strip()
+    if user and password:
+        session.trust_env = False
+        session.auth = _build_credential_auth(user, password)
+    elif os.name == "nt":
+        from requests_negotiate_sspi import HttpNegotiateAuth
+
+        auth = HttpNegotiateAuth()
+        if isinstance(auth, AuthBase):
+            auth = _SspiNegotiateAuth()
+        session.auth = auth
+    else:
+        raise OSError("Windows Integrated Authentication requires Windows or explicit credentials")
+    session.mount("https://", WindowsTrustAdapter(verify_ssl=verify_ssl))
+    return session
+
+
 class WindowsReader:
-    def __init__(self, interval=1.0, attempts=2, cancel=None, transport="session"):
+    def __init__(
+        self,
+        interval=1.0,
+        attempts=2,
+        cancel=None,
+        transport="session",
+        *,
+        username=None,
+        password=None,
+    ):
         if transport not in {"session", "powershell"}:
             raise ValueError("Unknown HTTP transport")
         self.interval, self.attempts, self.last = max(0.1, interval), attempts, 0.0
         self.lock = Lock()
         self.cancel = cancel
         self.transport = transport
+        self.username = (
+            username if username is not None else os.getenv("XCCB_USER", "")
+        ).strip()
+        self.password = (
+            password if password is not None else os.getenv("XCCB_PASSWORD", "")
+        )
         self.local = local()
         self.sessions = []
         self.metrics = {"requests": 0, "throttle_seconds": 0.0, "http_seconds": 0.0}
+
+    def _has_explicit_credentials(self):
+        return bool(self.username and self.password)
 
     def close(self):
         for session in self.sessions:
@@ -263,22 +428,20 @@ class WindowsReader:
         return json.loads(result.stdout.lstrip("\ufeff"))
 
     def _request(self, url):
-        if self.transport == "powershell":
+        if self.transport == "powershell" and os.name == "nt":
             return self._powershell_get(url)
         if not hasattr(self.local, "session"):
-            from requests_negotiate_sspi import HttpNegotiateAuth
-
-            auth = HttpNegotiateAuth()
-            if isinstance(auth, AuthBase):
-                auth = _SspiNegotiateAuth()
-            session = requests.Session()
-            session.auth = auth
-            session.mount("https://", WindowsTrustAdapter())
+            session = create_ntlm_session(self.username, self.password)
             self.local.session = session
             with self.lock:
                 self.sessions.append(session)
         with self.local.session.get(url, allow_redirects=False, timeout=(10, 25)) as response:
-            if response.status_code == 401 and isinstance(response, requests.Response):
+            if (
+                response.status_code == 401
+                and isinstance(response, requests.Response)
+                and os.name == "nt"
+                and not self._has_explicit_credentials()
+            ):
                 logging.debug(
                     "Session SSPI returned HTTP 401 for %s; retrying with PowerShell reader",
                     url,
@@ -295,7 +458,7 @@ class WindowsReader:
             raise OSError("Stopped by user")
 
     def get(self, url):
-        if os.name != "nt":
+        if os.name != "nt" and not self._has_explicit_credentials():
             raise OSError("Windows Integrated Authentication requires Windows")
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.netloc != "xccb2.intel.com":

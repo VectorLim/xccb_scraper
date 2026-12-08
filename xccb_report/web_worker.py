@@ -228,9 +228,11 @@ def run_job(client, base, job):
             ).close()
 
 
-def serve(base, token):
+def serve(base, token, *, studioai_token=""):
     with requests.Session() as client:
         client.headers["Authorization"] = "Bearer " + token
+        if studioai_token:
+            client.headers["Cnvrg-Api-Key"] = studioai_token
         while True:
             try:
                 with call(
@@ -294,17 +296,23 @@ def main():
         or location.password
         or location.query
         or location.fragment
-        or location.path
+        or ".." in location.path.split("/")
     ):
-        parser.error("Set XCCB_WEB_URL to the HTTPS origin of the report app.")
+        parser.error("Set XCCB_WEB_URL to the HTTPS URL of the report app.")
     secret_file = os.getenv("XCCB_WORKER_SECRET_FILE")
-    if not secret_file:
-        parser.error("Set XCCB_WORKER_SECRET_FILE to the worker token file.")
-    token = Path(secret_file).read_text(encoding="utf-8-sig").strip()
+    if secret_file:
+        token = Path(secret_file).read_text(encoding="utf-8-sig").strip()
+    else:
+        token = os.getenv("XCCB_WORKER_SECRET", "").strip()
+    if not token:
+        parser.error(
+            "Set XCCB_WORKER_SECRET_FILE or XCCB_WORKER_SECRET to the worker token."
+        )
     if len(token) < 32:
         parser.error("The worker token must be at least 32 characters.")
+    studioai_token = os.getenv("XCCB_STUDIOAI_TOKEN", "").strip()
     try:
-        serve(base, token)
+        serve(base, token, studioai_token=studioai_token)
     except KeyboardInterrupt:
         return 0
     return 0

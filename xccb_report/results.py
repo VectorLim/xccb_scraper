@@ -24,6 +24,7 @@ SHORT_NOTES = (
     ("Live capture failed: Stopped by user", "Stopped"),
     ("Live capture failed: Document deleted", "Document deleted on xCCB"),
     ("Live capture failed: Document not found", "Document not found on xCCB"),
+    ("Live capture failed: Windows authentication/access failed", "Auth failed (401/403)"),
     ("Live capture failed", "Capture failed"),
     ("Invalid xCCB", "Invalid link"),
     ("Missing or ambiguous DocumentID", "Invalid link"),

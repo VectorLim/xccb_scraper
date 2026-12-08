@@ -528,6 +528,10 @@ input, textarea, select, button {
 
 textarea,
 input[type="search"],
+input[type="text"],
+input[type="url"],
+input[type="number"],
+input[type="date"],
 select {
   width: 100%;
   padding: 0.5rem 0.65rem;
@@ -540,8 +544,36 @@ select {
 
 textarea:hover,
 input[type="search"]:hover,
+input[type="text"]:hover,
+input[type="url"]:hover,
+input[type="number"]:hover,
+input[type="date"]:hover,
 select:hover {
   border-color: var(--brand);
+}
+
+.ssrs-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding-bottom: 0.75rem;
+  margin-bottom: 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.date-range-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.date-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--text-muted);
 }
 
 textarea {
