@@ -180,17 +180,20 @@ def _find_oracle_lib_dirs():
 def _init_oracle_thick(oracledb):
     init_fn = getattr(oracledb, "init_oracle_client", None)
     if not callable(init_fn):
-        return False
-    for lib_dir in (None, *_find_oracle_lib_dirs()):
+        return False, ""
+    lib_dirs = _find_oracle_lib_dirs()
+    last_err = ""
+    for lib_dir in (*lib_dirs, None):
         try:
             if lib_dir:
                 init_fn(lib_dir=lib_dir)
             else:
                 init_fn()
-            return True
-        except Exception:  # noqa: BLE001
+            return True, ""
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
             continue
-    return False
+    return False, last_err
 
 
 def _find_tns_dir():
@@ -262,9 +265,15 @@ def _query_rows(predicate):
         try:
             import oracledb
 
+            # Must initialize thick mode BEFORE any thin-mode connect() call (oracledb locks mode on first connect).
+            thick_ok, thick_err = (
+                _init_oracle_thick(oracledb)
+                if _find_oracle_lib_dirs()
+                else (False, "")
+            )
             tns_dir = _find_tns_dir()
             connect_kwargs = {}
-            if tns_dir:
+            if tns_dir and not thick_ok:
                 try:
                     params = inspect.signature(oracledb.connect).parameters
                 except (TypeError, ValueError):
@@ -273,38 +282,32 @@ def _query_rows(predicate):
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 ):
                     connect_kwargs["config_dir"] = tns_dir
-            thick_tried = False
             for dsn in dsns:
                 for candidate_user, candidate_pwd in cred_pairs:
-                    for _retry in range(2):
-                        try:
-                            with oracledb.connect(
-                                user=candidate_user,
-                                password=candidate_pwd,
-                                dsn=dsn,
-                                **connect_kwargs,
-                            ) as conn:
-                                if hasattr(conn, "call_timeout"):
-                                    conn.call_timeout = 25000
-                                with conn.cursor() as cursor:
-                                    cursor.execute(sql)
-                                    cols = [col[0].upper() for col in cursor.description]
-                                    return [dict(zip(cols, row)) for row in cursor.fetchall()]
-                        except Exception as exc:  # noqa: BLE001
-                            oracle_err = exc
-                            err_text = str(exc)
-                            if "DPY-3015" in err_text and not thick_tried:
-                                thick_tried = True
-                                if _init_oracle_thick(oracledb):
-                                    continue
+                    try:
+                        with oracledb.connect(
+                            user=candidate_user,
+                            password=candidate_pwd,
+                            dsn=dsn,
+                            **connect_kwargs,
+                        ) as conn:
+                            if hasattr(conn, "call_timeout"):
+                                conn.call_timeout = 25000
+                            with conn.cursor() as cursor:
+                                cursor.execute(sql)
+                                cols = [col[0].upper() for col in cursor.description]
+                                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+                    except Exception as exc:  # noqa: BLE001
+                        oracle_err = exc
+                        err_text = str(exc)
+                        if "DPY-3015" in err_text and thick_err:
+                            oracle_err = RuntimeError(f"DPY-3015 (thick init: {thick_err})")
+                        # If TNS alias resolution or TCP connect failed, skip remaining users for this DSN.
+                        if any(
+                            code in err_text
+                            for code in ("DPY-4027", "DPY-4000", "DPY-6005", "ORA-12154")
+                        ):
                             break
-                    err_text = str(oracle_err)
-                    # If TNS alias resolution or TCP connect failed, skip remaining users for this DSN.
-                    if any(
-                        code in err_text
-                        for code in ("DPY-4027", "DPY-4000", "DPY-6005", "ORA-12154")
-                    ):
-                        break
         except ImportError:
             pass
 
