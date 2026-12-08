@@ -144,8 +144,8 @@ def _pyuber_connect(pyuber, datasource, user, password):
 
 
 _HRDS_TNS_DESCRIPTOR = (
-    "(DESCRIPTION=(ENABLE=BROKEN)(CONNECT_TIMEOUT=15)"
-    "(TRANSPORT_CONNECT_TIMEOUT=10)(RETRY_COUNT=3)(LOAD_BALANCE=OFF)(FAILOVER=ON)"
+    "(DESCRIPTION=(CONNECT_TIMEOUT=6)"
+    "(TRANSPORT_CONNECT_TIMEOUT=4)(RETRY_COUNT=0)(LOAD_BALANCE=OFF)(FAILOVER=ON)"
     "(ADDRESS_LIST="
     "(ADDRESS=(PROTOCOL=TCP)(HOST=143.182.205.25)(PORT=1521))"
     "(ADDRESS=(PROTOCOL=TCP)(HOST=143.182.205.26)(PORT=1521)))"
@@ -209,26 +209,6 @@ def _query_rows(predicate):
     except ImportError:
         pass
 
-    pyuber_err = None
-    try:
-        import PyUber
-
-        datasources = _pyuber_datasources(PyUber)
-        for attempt in range(2):
-            for ds in datasources:
-                try:
-                    conn = _pyuber_connect(PyUber, ds, user, password)
-                    cursor = conn.execute(sql)
-                    cols = [col[0].upper() for col in cursor.description]
-                    return [dict(zip(cols, row)) for row in cursor.fetchall()]
-                except Exception as exc:  # noqa: BLE001 - try next candidate datasource
-                    pyuber_err = exc
-            if attempt == 0 and _try_kinit(user, password):
-                continue
-            break
-    except ImportError:
-        pass
-
     explicit_dsn = os.getenv("XCCB_ORACLE_DSN", "").strip()
     dsns = [explicit_dsn] if explicit_dsn else ["ALL.EMPLOYEE_HRDS", _HRDS_TNS_DESCRIPTOR]
     oracle_err = None
@@ -268,11 +248,38 @@ def _query_rows(predicate):
                                 return [dict(zip(cols, row)) for row in cursor.fetchall()]
                     except Exception as exc:  # noqa: BLE001
                         oracle_err = exc
-                        # If TNS alias resolution failed, skip remaining users for this DSN and try the next DSN.
-                        if "DPY-4027" in str(exc) or "DPY-4000" in str(exc) or "ORA-12154" in str(exc):
+                        # If TNS alias resolution or TCP connect failed, skip remaining users for this DSN.
+                        err_text = str(exc)
+                        if any(
+                            code in err_text
+                            for code in ("DPY-4027", "DPY-4000", "DPY-6005", "ORA-12154")
+                        ):
                             break
         except ImportError:
             pass
+
+    pyuber_err = None
+    try:
+        import PyUber
+
+        datasources = _pyuber_datasources(PyUber)
+        for attempt in range(2):
+            all_bad_ds = True
+            for ds in datasources:
+                try:
+                    conn = _pyuber_connect(PyUber, ds, user, password)
+                    cursor = conn.execute(sql)
+                    cols = [col[0].upper() for col in cursor.description]
+                    return [dict(zip(cols, row)) for row in cursor.fetchall()]
+                except Exception as exc:  # noqa: BLE001 - try next candidate datasource
+                    pyuber_err = exc
+                    if "BadDataSource" not in str(exc):
+                        all_bad_ds = False
+            if attempt == 0 and not all_bad_ds and _try_kinit(user, password):
+                continue
+            break
+    except ImportError:
+        pass
 
     if oracle_err is not None and (
         explicit_dsn or pyuber_err is None or "BadDataSource" in str(pyuber_err)
