@@ -143,6 +143,16 @@ def _pyuber_connect(pyuber, datasource, user, password):
     return pyuber.connect(datasource=datasource)
 
 
+_HRDS_TNS_DESCRIPTOR = (
+    "(DESCRIPTION=(ENABLE=BROKEN)(CONNECT_TIMEOUT=15)"
+    "(TRANSPORT_CONNECT_TIMEOUT=10)(RETRY_COUNT=3)(LOAD_BALANCE=OFF)(FAILOVER=ON)"
+    "(ADDRESS_LIST="
+    "(ADDRESS=(PROTOCOL=TCP)(HOST=143.182.205.25)(PORT=1521))"
+    "(ADDRESS=(PROTOCOL=TCP)(HOST=143.182.205.26)(PORT=1521)))"
+    "(CONNECT_DATA=(SERVICE_NAME=sfc_srvc)))"
+)
+
+
 def _find_tns_dir():
     for candidate in (
         os.getenv("TNS_ADMIN", "").strip(),
@@ -220,7 +230,7 @@ def _query_rows(predicate):
         pass
 
     explicit_dsn = os.getenv("XCCB_ORACLE_DSN", "").strip()
-    dsn = explicit_dsn or "ALL.EMPLOYEE_HRDS"
+    dsns = [explicit_dsn] if explicit_dsn else ["ALL.EMPLOYEE_HRDS", _HRDS_TNS_DESCRIPTOR]
     oracle_err = None
     cred_pairs = []
     if datasyncx_account is not None:
@@ -243,24 +253,30 @@ def _query_rows(predicate):
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 ):
                     connect_kwargs["config_dir"] = tns_dir
-            for candidate_user, candidate_pwd in cred_pairs:
-                try:
-                    with oracledb.connect(
-                        user=candidate_user,
-                        password=candidate_pwd,
-                        dsn=dsn,
-                        **connect_kwargs,
-                    ) as conn:
-                        with conn.cursor() as cursor:
-                            cursor.execute(sql)
-                            cols = [col[0].upper() for col in cursor.description]
-                            return [dict(zip(cols, row)) for row in cursor.fetchall()]
-                except Exception as exc:  # noqa: BLE001
-                    oracle_err = exc
+            for dsn in dsns:
+                for candidate_user, candidate_pwd in cred_pairs:
+                    try:
+                        with oracledb.connect(
+                            user=candidate_user,
+                            password=candidate_pwd,
+                            dsn=dsn,
+                            **connect_kwargs,
+                        ) as conn:
+                            with conn.cursor() as cursor:
+                                cursor.execute(sql)
+                                cols = [col[0].upper() for col in cursor.description]
+                                return [dict(zip(cols, row)) for row in cursor.fetchall()]
+                    except Exception as exc:  # noqa: BLE001
+                        oracle_err = exc
+                        # If TNS alias resolution failed, skip remaining users for this DSN and try the next DSN.
+                        if "DPY-4027" in str(exc) or "DPY-4000" in str(exc) or "ORA-12154" in str(exc):
+                            break
         except ImportError:
             pass
 
-    if explicit_dsn and oracle_err is not None:
+    if oracle_err is not None and (
+        explicit_dsn or pyuber_err is None or "BadDataSource" in str(pyuber_err)
+    ):
         raise oracle_err
     if pyuber_err is not None:
         raise pyuber_err
